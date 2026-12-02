@@ -107,6 +107,12 @@ llm_default_limit = to_integer(os.environ.get('LLM_DEFAULT_LIMIT', os.environ.ge
 answer_results_max_rows = to_integer(os.environ.get('ANSWER_RESULTS_MAX_ROWS', 50))
 answer_results_max_columns = to_integer(os.environ.get('ANSWER_RESULTS_MAX_COLUMNS', 10))
 
+# Answer limit: how much of the query result the answer LLM reads. Separate from
+# max_limit (rows the query returns; the caller always gets all of them). The
+# first ANSWER_PROMPT_MAX_ROWS rows are sent, cut to ANSWER_PROMPT_MAX_CHARS.
+answer_prompt_max_rows = to_integer(os.environ.get('ANSWER_PROMPT_MAX_ROWS', 100))
+answer_prompt_max_chars = to_integer(os.environ.get('ANSWER_PROMPT_MAX_CHARS', 50000))
+
 # Chain telemetry dispatch (utils/chain_logger.py). Posts are queued and sent by
 # one background worker, so these bound the queue rather than the request path.
 # Note the two interact: a log endpoint that stops responding drains at one post
@@ -119,6 +125,8 @@ log_flush_timeout = to_integer(os.environ.get('TIMBR_LOG_FLUSH_TIMEOUT', 5))
 enable_trace = to_boolean(os.environ.get('TIMBR_ENABLE_TRACE', 'true'))
 enable_history = to_boolean(os.environ.get('TIMBR_ENABLE_HISTORY', 'true'))
 history_save_results = to_boolean(os.environ.get('TIMBR_HISTORY_SAVE_RESULTS', 'false'))
+# History row for runs that stop at the SQL/rows (ExecuteTimbrQueryChain, TimbrSqlAgent(generate_answer=False)).
+enable_sql_history = to_boolean(os.environ.get('TIMBR_ENABLE_SQL_HISTORY', 'false'))
 
 enable_memory = to_boolean(os.environ.get('TIMBR_ENABLE_MEMORY', 'true'))
 memory_window_size = to_integer(os.environ.get('TIMBR_MEMORY_WINDOW_SIZE', 3))
@@ -157,6 +165,19 @@ technical_context_properties = parse_list(os.environ.get('TECHNICAL_CONTEXT_PROP
 # statistics are loaded only for the columns that survive into the prompt
 # instead of for every concept within graph_depth.
 defer_technical_context = to_boolean(os.environ.get('TIMBR_DEFER_TECHNICAL_CONTEXT', 'true'))
+
+# Fan-out notes on relationship paths (plan 03 B): earlier to-many hops
+# ("fan-out via ...") and the path target's key. Off by default until the live check.
+fanout_tags = to_boolean(os.environ.get('TIMBR_FANOUT_TAGS', 'false'))
+
+# Latency (plan 11). Append a length cap for 'reason' to the identify-concept and generate-SQL prompts.
+short_reasons = to_boolean(os.environ.get('TIMBR_SHORT_REASONS', 'true'))
+# Answer style: 'full' (today's answer) or 'compact' (at most 3 sentences, no table re-typing).
+answer_mode = os.environ.get('TIMBR_ANSWER_MODE', 'full')
+
+# run_benchmark: also report strict_correct_rate / strict_correct_count (correct only).
+# correct_rate itself always counts correct + partial.
+benchmark_strict_correct_rate = to_boolean(os.environ.get('BENCHMARK_STRICT_CORRECT_RATE', 'false'))
 
 # Fuzzy matching via`process.cdist` instead of `process.extractOne`.
 fuzzy_use_cdist = to_boolean(os.environ.get('TIMBR_FUZZY_USE_CDIST', 'true'))

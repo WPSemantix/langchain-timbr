@@ -343,8 +343,9 @@ class TestDefaultOntologyOrder:
             rel_name: ontology.cardinality_of("order", rel_name)
             for rel_name in meta.relationships
         }
-        # At least one OTM (i.e. 1:N or N:M) relationship is expected on order
-        otm_kinds = {"1:N", "N:M"}
+        # At least one OTM (i.e. 1:N or N:M) relationship is expected on order.
+        # 'unknown' (no join-key evidence) is treated as a possible fan-out.
+        otm_kinds = {"1:N", "N:M", "unknown"}
         assert any(c in otm_kinds for c in cardinalities.values()), (
             f"Expected at least one OTM relationship on order, got: {cardinalities}"
         )

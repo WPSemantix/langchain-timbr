@@ -414,6 +414,8 @@ def _select_kb_examples(kb_matches: list, names: Optional[List[str]]) -> List[Di
             selected.append({
                 "example_name": example_name,
                 "knowledge_base": getattr(match, "knowledge_base", ""),
+                # Not rendered into prompts; run_benchmark reports it in kb_items.
+                "question": getattr(match, "question", ""),
                 "instructions": getattr(match, "instructions", None),
                 "query": getattr(match, "query", None),
             })

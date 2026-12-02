@@ -276,65 +276,47 @@ def test_planner_is_shown_the_rules_of_the_concepts_it_chooses_among():
         ("concept", "invoice"): {"selection": ["not in the neighbourhood"]},
     })
 
-    block = build_filtered._render_concept_rules_block(
+    texts = build_filtered._concept_rule_texts(
         rules, ["contract_term", "contract", "party"], _ontology(),
     )
-    assert block == (
-        "Concept rules:\n"
-        "- `party`:\n"
-        f"  instructions: {ALIAS_RULE}\n"
-        f"  sub-type `provider` selection_rules: {GUEST_RULE}"
-    )
+    assert texts == {
+        "party": f"instructions: {ALIAS_RULE}\nsub-type `provider` selection_rules: {GUEST_RULE}",
+    }
 
 
-def test_planner_rules_block_joins_relationship_and_concept_rules():
+def test_no_rules_means_no_rule_texts():
     edge = SimpleNamespace(relationship_name="party_to_contract")
+    rules = _rules({("concept", "party"): {"selection": [GUEST_RULE]}})
+
+    assert build_filtered._concept_rule_texts(rules, ["contract"], _ontology()) == {}
+    assert build_filtered._concept_rule_texts(None, ["party"], _ontology()) == {}
+    assert build_filtered._relationship_rule_texts(None, [edge]) == {}
+
+
+def test_anchor_shows_only_its_selection_rules_labelled_as_used_to_choose_it():
+    """The anchor's rules already decided concept selection. Shown unlabelled, a
+    synonym rule on the anchor made the planner re-anchor away ("show all guests"
+    on `party` moved to another concept), so they come labelled, SELECTION only —
+    and must not come back as a "sub-type" rule under the anchor's own parent
+    (`legal_entity`) when that parent is in the neighbourhood."""
     rules = _rules({
-        ("relationship", "party_to_contract"): {"selection": ["prefer the signing party"]},
-        ("concept", "party"): {"selection": [GUEST_RULE]},
-    })
-
-    block = build_filtered._render_planner_rules_block(rules, [edge], ["party"], _ontology())
-    assert block.startswith("Relationship selection rules:\n- `party_to_contract`:")
-    assert "\n\nConcept rules:\n- `party`:\n  selection_rules: " + GUEST_RULE in block
-
-    # nothing applicable -> "" (the planner prompt stays byte-identical)
-    assert build_filtered._render_planner_rules_block(rules, [], ["contract"], _ontology()) == ""
-    assert build_filtered._render_planner_rules_block(None, [edge], ["party"], _ontology()) == ""
-
-
-def test_planner_is_not_shown_the_anchors_own_rules(monkeypatch):
-    """The anchor's rules already decided concept selection. Shown to the planner,
-    a synonym rule on the anchor made it re-anchor away ("show all guests" on
-    `party` moved to another concept). Only the neighbours' rules are passed —
-    and the anchor's must not come back as a "sub-type" rule under its own
-    parent (`legal_entity`) when that parent is in the neighbourhood."""
-    seen = []
-    monkeypatch.setattr(build_filtered, "EdgeIndex", lambda ontology: None)
-    monkeypatch.setattr(
-        build_filtered, "_build_subgraph_and_ddl",
-        lambda **kw: (
-            ["party", "contract", "legal_entity"], {}, [], "ddl",
-            [SimpleNamespace(concept="contract_term")],
-        ),
-    )
-
-    def _step1(**kw):
-        seen.append(kw["rules_block"])
-        raise RuntimeError("stop after the first planner call")
-    monkeypatch.setattr(build_filtered, "_step1_with_validation_retries", _step1)
-
-    rules = _rules({
-        ("concept", "party"): {"selection": [GUEST_RULE]},
+        ("concept", "party"): {"selection": [GUEST_RULE], "instruction": [ALIAS_RULE]},
         ("concept", "provider"): {"selection": [GUEST_RULE]},   # sub-type of the anchor
         ("concept", "contract_term"): {"instruction": ["terms are per contract"]},
     })
-    build_filtered.build_filtered_metadata(
-        question="show all guests", anchor="party", ontology=_ontology(), llm=None,
-        config=SimpleNamespace(max_graph_depth=3), graph_depth=1, rules=rules,
+
+    texts = build_filtered._concept_rule_texts(
+        rules, ["party", "contract", "legal_entity", "contract_term"], _ontology(), anchor="party",
     )
 
-    assert seen == ["Concept rules:\n- `contract_term`:\n  instructions: terms are per contract"]
+    assert texts == {
+        "party": (
+            "rules used to choose this anchor:\n"
+            f"  selection_rules: {GUEST_RULE}\n"
+            f"  sub-type `provider` selection_rules: {GUEST_RULE}"
+        ),
+        "contract_term": "instructions: terms are per contract",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -445,13 +427,14 @@ def test_reasoning_status_is_the_evaluators_verdict(flow):
     assert flow.run(["correct"])["reasoning_status"] == "correct"
 
 
-def test_a_rewrite_made_from_the_feedback_is_reported_as_correct(flow):
+def test_a_rewrite_made_from_the_feedback_is_reported_as_revised(flow):
     """No step is left to re-evaluate it, and 'partial' was the verdict on the
-    SQL it replaced. The reason is the rewrite's own, not the evaluator's."""
+    SQL it replaced, so it is 'revised', not 'correct'. The reason is the
+    rewrite's own, not the evaluator's."""
     res = flow.run(["partial"])
 
     assert res["sql"] == SQL_REASONED
-    assert res["reasoning_status"] == "correct"
+    assert res["reasoning_status"] == "revised"
     assert res["generate_sql_reason"] == REGEN_REASON
 
 
@@ -482,8 +465,9 @@ def test_failed_evaluation_keeps_the_first_reason_and_stays_correct(flow):
     assert res["reasoning_status"] == "correct"
 
 
-def test_without_reasoning_the_status_stays_correct(flow):
-    assert flow.run([], enable_reasoning=False)["reasoning_status"] == "correct"
+def test_without_reasoning_there_is_no_status(flow):
+    # Nothing assessed the SQL, so no status is reported.
+    assert flow.run([], enable_reasoning=False)["reasoning_status"] is None
 
 
 def test_regeneration_hands_the_previous_plan_to_the_context_builder(flow):
@@ -491,6 +475,12 @@ def test_regeneration_hands_the_previous_plan_to_the_context_builder(flow):
 
     assert flow.builds[0].get("previous_plan") is None
     assert flow.builds[1]["previous_plan"] == FIRST_PLAN
+
+
+def test_identify_reason_reaches_every_context_build(flow):
+    flow.run(["partial"])
+
+    assert [b.get("identify_concept_reason") for b in flow.builds] == ["r", "r"]
 
 
 def test_evaluator_receives_the_generators_rule_concepts(flow, monkeypatch):
@@ -568,3 +558,39 @@ def test_replan_is_shown_the_previous_selection_to_revalidate(dynamic):
     assert note.startswith(CRITIQUE)
     assert "Previous schema selection (re-validate)" in note
     assert "anchor `party`" in note and "`has_party[contract]`" in note
+
+
+def test_planner_is_shown_why_the_anchor_was_selected(dynamic):
+    dynamic.call(note=CRITIQUE, identify_concept_reason="  Guest is a synonym for party.  ")
+
+    note = dynamic.planner_notes[0]
+    assert note.startswith(CRITIQUE)
+    assert "**Why the anchor concept `party` was selected:**\nGuest is a synonym for party." in note
+
+
+def test_a_reworded_identify_reason_is_served_from_cache(dynamic):
+    sink: dict = {}
+    dynamic.call(identify_concept_reason="first reason")
+    dynamic.call(identify_concept_reason="second reason", plan_sink=sink)
+
+    assert len(dynamic.planner_notes) == 1
+    assert "first reason" in dynamic.planner_notes[0]
+    assert sink["anchor"] == "party"
+
+
+def test_a_different_previous_plan_forces_a_replan(dynamic):
+    dynamic.call()
+    dynamic.call(previous_plan=FIRST_PLAN)
+
+    assert len(dynamic.planner_notes) == 2
+
+
+def test_planner_property_picks_map_to_technical_context_columns():
+    names = ["party_name", "has_party[contract].contract_id", "status", "of[contract].status"]
+
+    picks = TLU._planner_priority_columns(
+        ["party.party_name", "contract.contract_id", "invoice.total", "garbage"], names, "party",
+    )
+
+    assert picks == {"party_name", "has_party[contract].contract_id"}
+    assert TLU._planner_priority_columns(None, names, "party") == set()

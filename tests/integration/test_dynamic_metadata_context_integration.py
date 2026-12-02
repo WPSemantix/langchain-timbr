@@ -308,7 +308,7 @@ class TestCardinalitySurfacing:
         edge_lines = re.findall(r"-\[[^\]]+\]->\s*\w+", ddl)
         assert edge_lines, "Expected at least one `-[rel, card]-> target` edge line in the Compact DDL"
         for line in edge_lines:
-            assert any(card in line for card in ("N:M", "N:1", "1:N", "1:1")), (
+            assert any(card in line for card in ("N:M", "N:1", "1:N", "1:1", "unknown")), (
                 f"edge line missing cardinality marker: {line!r}"
             )
 
@@ -337,7 +337,7 @@ class TestCardinalitySurfacing:
         edge_lines = re.findall(r"-\[[^\]]+\]->\s*\w+", ddl)
         assert edge_lines, "Expected at least one `-[rel, card]-> target` edge line in the Compact DDL"
         for line in edge_lines:
-            assert any(card in line for card in ("N:M", "N:1", "1:N", "1:1"))
+            assert any(card in line for card in ("N:M", "N:1", "1:N", "1:1", "unknown"))
 
 
 # ---------------------------------------------------------------------------

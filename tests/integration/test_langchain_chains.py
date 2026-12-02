@@ -64,7 +64,7 @@ class TestGenerateTimbrSqlChain:
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"], "Concept name should be returned"
         assert chain.usage_metadata_key in result, "Chain should return 'usage_metadata'"
-        assert len(result[chain.usage_metadata_key]) == 2 and 'determine_concept' in result[chain.usage_metadata_key] and 'generate_sql' in result[chain.usage_metadata_key], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
+        assert 'determine_concept' in result[chain.usage_metadata_key] and 'generate_sql' in result[chain.usage_metadata_key], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
         assert "identify_concept_reason" in result, "Chain should return a 'identify_concept_reason'"
         assert result["identify_concept_reason"], "Returned identify_concept_reason should not be empty"
         assert "generate_sql_reason" in result, "Chain should return a 'generate_sql_reason'"

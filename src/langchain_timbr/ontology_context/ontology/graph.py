@@ -10,6 +10,7 @@ to twice the window to be noticed.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
 
@@ -17,6 +18,8 @@ from ...config import filtered_cache_size, metadata_prefetch_workers
 from .cardinality import derive_cardinality
 from .models import ConceptMetadata, RelationshipLookupEntry, RelationshipMeta
 from .parser import parse_describe_output
+
+logger = logging.getLogger(__name__)
 
 
 def _split_csv(value) -> list[str]:
@@ -98,6 +101,9 @@ class Ontology:
         # than reading this directly. Populated in the same pass as
         # _inheritance_lookup — one sys_ontology fetch serves both.
         self._pk_lookup: dict[str, tuple[str, ...]] | None = None
+        # concept_name -> description from sys_ontology.description (blank ones
+        # omitted). Same fetch as the two lookups above.
+        self._description_lookup: dict[str, str] | None = None
         # Side cache for Plan 2 filtered-metadata results (Step 0+1 outputs).
         # Keyed by an arbitrary tuple (question, anchor, graph_depth, ...) chosen
         # by the caller. Invalidated together with concept cache on version change.
@@ -105,6 +111,10 @@ class Ontology:
         # days without an ontology change needs a size bound as well: LRU, capped
         # at ``filtered_cache_size`` (env TIMBR_FILTERED_CACHE_SIZE).
         self._filtered_cache: "OrderedDict[tuple, object]" = OrderedDict()
+        # Statistics-proven unique join columns (cardinality evidence), loaded
+        # once on first cardinality_of. See _unique_columns.
+        self._unique_cols: dict[str, set[str]] | None = None
+        self._unique_lock = threading.Lock()
 
     # ---- public API --------------------------------------------------------
 
@@ -147,12 +157,17 @@ class Ontology:
         except Exception as exc:
             self._failed[name] = exc
             raise
-        # Also surface the chain on ConceptMetadata for downstream callers
-        # (the parser itself doesn't set this field — kept separate so the
-        # parser stays independent of sys_ontology fetching).
-        if chain:
+        # Also surface the chain and description on ConceptMetadata for
+        # downstream callers (the parser itself doesn't set these fields — kept
+        # separate so the parser stays independent of sys_ontology fetching).
+        description = (self._description_lookup or {}).get(name)
+        if chain or description:
             from dataclasses import replace
-            meta = replace(meta, inheritance_chain=chain)
+            meta = replace(
+                meta,
+                inheritance_chain=chain or meta.inheritance_chain,
+                description=description or meta.description,
+            )
         self._cache[name] = meta
         return meta
 
@@ -209,11 +224,20 @@ class Ontology:
         self._ensure_version()
         return (self._inheritance_lookup or {}).get(concept, ())
 
+    def description_of(self, concept: str) -> str | None:
+        """Return ``concept``'s description from ``sys_ontology``, or None.
+
+        No describe call, so callers can read it for concepts they never fetch
+        (the planner's nearby list).
+        """
+        self._ensure_version()
+        return (self._description_lookup or {}).get(concept)
+
     def subconcepts_of(self, concept: str) -> list[str]:
         """Return concept names whose inheritance_chain contains ``concept``.
 
-        Used by the serializer when include_logic_concepts is enabled to emit
-        the per-concept ``subconcepts:`` line. Excludes ``concept`` itself.
+        Used by the serializer to emit the per-concept ``sub-types:`` line.
+        Excludes ``concept`` itself.
         Result is lex-sorted for deterministic output.
         """
         self._ensure_version()
@@ -233,8 +257,8 @@ class Ontology:
         non-empty entry: a child's own keys override its parent's.
 
         Returns an empty set for a concept with no entry anywhere in the chain.
-        ``derive_cardinality`` then degrades that relationship to its default
-        rather than raising — cardinality is ranking input, never correctness.
+        ``derive_cardinality`` then reports that relationship as 'unknown'
+        rather than raising.
         """
         self._ensure_version()
         own = (self._pk_lookup or {}).get(concept)
@@ -317,7 +341,7 @@ class Ontology:
         return out
 
     def cardinality_of(self, concept: str, relationship_name: str) -> str:
-        """Return one of 'N:M' | 'N:1' | '1:N' | '1:1' for the relationship.
+        """Return one of 'N:M' | 'N:1' | '1:N' | '1:1' | 'unknown' for the relationship.
 
         Describes nothing: the relationship comes from
         ``outbound_relationships`` and both primary-key sets from ``pks_of``,
@@ -330,11 +354,53 @@ class Ontology:
             raise KeyError(
                 f"Relationship {relationship_name!r} not found on concept {concept!r}"
             )
+        unique = self._unique_columns()
         return derive_cardinality(
             rel,
             source_pks=self.pks_of(concept),
             target_pks=self.pks_of(rel.target_concept),
+            source_unique_keys=[{c} for c in unique.get(concept, ())],
+            target_unique_keys=[{c} for c in unique.get(rel.target_concept, ())],
         )
+
+    def _unique_columns(self) -> dict[str, set[str]]:
+        """Non-PK single join columns the statistics prove unique, per concept.
+
+        One batched statistics read per ontology version (this instance), so a
+        relationship's label never depends on what an earlier question happened
+        to load. Any failure means "no evidence": the relationship stays
+        'unknown', never wrongly N:1.
+        """
+        if self._unique_cols is not None:
+            return self._unique_cols
+        with self._unique_lock:
+            if self._unique_cols is None:
+                self._unique_cols = self._load_unique_columns()
+        return self._unique_cols
+
+    def _load_unique_columns(self) -> dict[str, set[str]]:
+        conn_params = getattr(self._client, "conn_params", None)
+        if not isinstance(conn_params, dict):
+            return {}
+        candidates: dict[str, set[str]] = {}
+        for source, rels in (self._rel_by_concept or {}).items():
+            for entry in rels.values():
+                if entry.is_mtm or not entry.target_concept:
+                    continue
+                for side, keys in ((source, entry.source_join_keys),
+                                   (entry.target_concept, entry.target_join_keys)):
+                    if len(keys) == 1 and set(keys) != self.pks_of(side):
+                        candidates.setdefault(side, set()).add(keys[0])
+        try:
+            from ...technical_context.statistics_loader.uniqueness import load_unique_columns
+            pairs = load_unique_columns(candidates, conn_params)
+        except Exception as exc:
+            logger.warning("Column uniqueness from statistics unavailable: %s", exc)
+            return {}
+        out: dict[str, set[str]] = {}
+        for concept, col in pairs:
+            out.setdefault(concept, set()).add(col)
+        return out
 
     def invalidate(self) -> None:
         """Force a fresh version check + relationship-lookup rebuild on next call."""
@@ -343,8 +409,10 @@ class Ontology:
         self._rel_lookup = None
         self._rel_by_concept = None
         self._outbound_rels.clear()
+        self._unique_cols = None
         self._inheritance_lookup = None
         self._pk_lookup = None
+        self._description_lookup = None
         self._filtered_cache.clear()
 
     # ---- side cache for Plan 2 filtered-metadata results -------------------
@@ -394,7 +462,7 @@ class Ontology:
                     by_concept.setdefault(owner, {})[rel_name] = entry
                 self._rel_by_concept = by_concept
             if self._inheritance_lookup is None:
-                self._inheritance_lookup, self._pk_lookup = (
+                self._inheritance_lookup, self._pk_lookup, self._description_lookup = (
                     self._build_ontology_lookups()
                 )
 
@@ -426,10 +494,10 @@ class Ontology:
 
     def _build_ontology_lookups(
         self,
-    ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]], dict[str, str]]:
         """Fetch ``sys_ontology`` once per ontology version.
 
-        Returns ``(inheritance_lookup, pk_lookup)``:
+        Returns ``(inheritance_lookup, pk_lookup, description_lookup)``:
 
         - ``{concept_name: (parent_1, parent_2, ..., 'thing')}`` — the parent
           chain as timbr emits it (typically root-direction ordered, ending at
@@ -438,8 +506,9 @@ class Ontology:
         - ``{concept_name: (pk_prop, ...)}`` — the concept's *directly declared*
           primary keys. Blank for a concept that inherits its PK; ``_pks_of``
           resolves that by walking the chain above.
+        - ``{concept_name: description}`` — blank descriptions omitted.
 
-        Both come from the same row set: one fetch, not two.
+        All come from the same row set: one fetch, not three.
 
         Tolerates the absence of ``fetch_inheritance_meta`` on the client —
         in that case, returns empty dicts (inheritance section in the
@@ -447,13 +516,14 @@ class Ontology:
         """
         fetcher = getattr(self._client, "fetch_inheritance_meta", None)
         if fetcher is None:
-            return {}, {}
+            return {}, {}, {}
         try:
             rows = fetcher() or []
         except Exception:
-            return {}, {}
+            return {}, {}, {}
         out: dict[str, tuple[str, ...]] = {}
         pks: dict[str, tuple[str, ...]] = {}
+        descriptions: dict[str, str] = {}
         for r in rows:
             concept = r.get("concept")
             if not concept:
@@ -462,4 +532,7 @@ class Ontology:
             if chain:
                 out[concept] = chain
             pks[concept] = tuple(_split_csv(r.get("primary_keys")))
-        return out, pks
+            description = str(r.get("description") or "").strip()
+            if description:
+                descriptions[concept] = description
+        return out, pks, descriptions

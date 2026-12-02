@@ -25,27 +25,42 @@ You will receive:
 - USER QUESTION: the natural-language question to answer.
 - ANCHOR CONCEPT: the entity the SQL FROM clause will reference.
 - ONTOLOGY SUBGRAPH: a Compact DDL listing of concepts, properties, measures, and relationships reachable from the anchor. The subgraph has TWO bands:
-    * `## CONCEPTS` — concept blocks. Most are FULL-detail (description, props, measures, rels, incoming). Concepts promoted via a prior `expand_to` appear as MINIMAL blocks: heading + `description:` + a `rels:` block showing the concept's full outgoing relationships (including edges to `## REACHABLE` names). They omit `props:`, `measures:`, and `incoming:`. A MINIMAL block's rels are fully usable for `build_path` — an edge it shows to a `## REACHABLE` concept lets you END a path there with no further expand. **ANY concept with a `### <name>` heading in `## CONCEPTS` — FULL or MINIMAL, at any hop — is fully usable for `build_path` segments. Do NOT request expansion for these names.**
-    * `## REACHABLE: name1, name2, ...` — names only. You can use one as the end of a path as soon as you see an edge pointing to it in a rendered `rels:` block — no expand needed to end there. Only `expand_to` a concept when you need to go THROUGH it to reach something further.
+    * `## CONCEPTS` — concept blocks. Most are FULL-detail (description, props, measures, rels, then the concept's `sub-types:` and KB rules when it has any). Concepts promoted via a prior `expand_to` appear as MINIMAL blocks: heading + `description:` + a `rels:` block showing the concept's full outgoing relationships (including edges to `## REACHABLE` names). They omit `props:` and `measures:`, and add the concept's `sub-types:` and rules when it has any. A MINIMAL block's rels are fully usable for `build_path` — an edge it shows to a `## REACHABLE` concept lets you END a path there with no further expand. **ANY concept with a `### <name>` heading in `## CONCEPTS` — FULL or MINIMAL, at any hop — is fully usable for `build_path` segments. Do NOT request expansion for these names.**
+    * `## REACHABLE` — further concepts by name: on one line (`## REACHABLE: name1, name2, ...`), or one per line with a short description, `sub-types:` and rules when any of them has some. You can use one as the end of a path as soon as you see an edge pointing to it in a rendered `rels:` block — no expand needed to end there. Only `expand_to` a concept when you need to go THROUGH it to reach something further.
+    * `sub-types:` under a concept lists its sub-types: subsets of that concept's own rows, selected in SQL by a flag column. They are NOT relationships or separate concepts: never use one in a path segment, as an expand target or as a new anchor. When the question refers to a sub-type, keep the concept that lists it.
+    * `question matches:` under a concept lists its props, measures and sub-types whose names resemble words in the question. It is a name-similarity hint, not proof, and it stays even when `props:` or `measures:` are hidden.
 
 Edge direction in the subgraph (IMPORTANT — do NOT reverse):
-- `rels:` lines under a concept are the ONLY traversable edges. Format `-[<rel>, <card>]-> <target>` means the edge goes FROM this concept TO <target>. Path segments MUST use this direction: {from: <this concept>, rel: <rel>, to: <target>}.
-- `incoming:` lines (format `- <source>.<rel>`) are a REFERENCE LIST showing which other concepts in the subgraph point AT this concept. They are NOT traversable in this direction — the actual edge lives in `<source>`'s `rels:` block. If you need to use such an edge, write the segment in its native direction: {from: <source>, rel: <rel>, to: <this concept>}, not the reverse.
-- Never invert a `rels:` edge. If the question implies a "reverse" traversal (e.g. starting from an `incoming:` source), START the path from that source concept; do not flip the from/to fields."""
+- `rels:` lines under a concept and the steps of `## ROUTES` lines are the ONLY traversable edges. Format `-[<rel>, <card>]-> <target>` means the edge goes FROM this concept TO <target>. A `# ...` note after it carries the relationship's description, properties or KB rules. Path segments MUST use this direction: {from: <this concept>, rel: <rel>, to: <target>}.
+- Each edge is listed once, under its source concept. To find what points AT a concept, look for it as a `<target>` in other concepts' `rels:` blocks.
+- Never invert a `rels:` edge. If the question implies a "reverse" traversal, START the path from the concept whose `rels:` block holds the edge; do not flip the from/to fields."""
 
 
 _DECISION_PROCEDURE = """## DECISION PROCEDURE (follow in order, stop at first match)
 1. Identify the TARGET: the deepest concept named or implied by the question.
-2. Scan every visible `rels:` block for an edge pointing to TARGET.
+2. Scan every visible `rels:` block and `## ROUTES` line for an edge pointing to TARGET.
 3. If such an edge is visible → emit `build_path`. Do NOT expand.
 4. Else if TARGET already has a `###` heading in `## CONCEPTS` → emit `build_path`. Do NOT expand.
 5. Else if TARGET is in `## REACHABLE` → emit `expand_to: [TARGET]` (the destination itself, never an intermediate hop).
-6. After any expansion, repeat from step 2.
+6. After any expansion, repeat from step 2. When `## ROUTES` lists several routes to TARGET, choose the one whose relationship names and descriptions fit the question — `R1` is the default, not a requirement — and copy its steps into `build_path` segments.
 
 **Generic guidance:**
 - Always prefer `build_path` the moment any required edge becomes visible or the target is already in `## CONCEPTS`.
 - Never expand a concept just because it is "on the way" — only expand the actual TARGET named/implied by the question.
 - One `expand_to` on the destination reveals the full connecting chain (intermediates become usable without naming them yourself)."""
+
+
+# Shown instead of _DECISION_PROCEDURE when `expand_to` is not allowed (empty
+# REACHABLE band or expand budget spent): the full procedure's expand rules
+# made the planner request the action anyway.
+_DECISION_PROCEDURE_NO_EXPAND = """## DECISION PROCEDURE (follow in order, stop at first match)
+1. Identify the TARGET: the deepest concept named or implied by the question.
+2. Scan every visible `rels:` block and `## ROUTES` line for an edge pointing to TARGET.
+3. If such an edge is visible → emit `build_path`.
+4. Else if TARGET already has a `###` heading in `## CONCEPTS` → emit `build_path`.
+5. When `## ROUTES` lists several routes to TARGET, choose the one whose relationship names and descriptions fit the question — `R1` is the default, not a requirement — and copy its steps into `build_path` segments.
+
+`expand_to` is not available this round: build the path from the edges already shown."""
 
 
 _ACTION_PREAMBLE = """Your task is to return a JSON object with EXACTLY ONE action per response. The shape of the object is one of the variants below — set the `action` field to indicate which variant you are emitting. Do NOT mix payloads from different actions in a single response."""
@@ -57,13 +72,12 @@ Use this when you can construct the SQL traversal from concepts already in the `
 ```json
 {
   "action": "build_path",
+  "conditions": ["<each entity or condition in the question, at most 8 words> -> <path_id that covers it>", ...],
   "selected_concepts": ["<concept>", ...],
   "selected_properties": ["<concept>.<property>", ...],
-  "selected_measures": ["<concept>.<measure>", ...],
   "selected_paths": [
     {
       "path_id": "P1",
-      "purpose": "<why this path is needed>",
       "segments": [
         { "from": "<concept>", "rel": "<rel_name>", "to": "<target>", "is_intermediate": false }
       ],
@@ -93,12 +107,11 @@ Example — a question that forks from anchor `a` to `b` AND to `d` (reached thr
   "action": "build_path",
   "selected_concepts": ["a", "b", "c", "d"],
   "selected_properties": ["b.b_name", "d.d_name"],
-  "selected_measures": [],
   "selected_paths": [
-    { "path_id": "P1", "purpose": "a's b data (one branch of the fork)",
+    { "path_id": "P1",
       "segments": [ { "from": "a", "rel": "has_b", "to": "b", "is_intermediate": false } ],
       "is_recursive": false },
-    { "path_id": "P2", "purpose": "d reached through waypoint c (other branch)",
+    { "path_id": "P2",
       "segments": [ { "from": "a", "rel": "has_c", "to": "c", "is_intermediate": true },
                     { "from": "c", "rel": "has_d", "to": "d", "is_intermediate": false } ],
       "is_recursive": false }
@@ -121,7 +134,7 @@ Use ONLY after following the DECISION PROCEDURE. Expand the destination the ques
 
 Field guidance for expand_to:
 - Targets must come **exclusively** from `## REACHABLE`. Anything already in `## CONCEPTS` (FULL or MINIMAL) is invalid and will be rejected.
-- Reveals the target's outgoing `rels:` plus any connecting intermediates from the current frontier in one step.
+- Reveals up to 5 ranked routes from the anchor to the target in `## ROUTES` (plus routes between expanded targets), and MINIMAL blocks for the best route's concepts, in one step.
 - If an edge to TARGET is already visible (per step 2 of the procedure) → do NOT expand; emit `build_path`.
 - One expand reveals the full necessary chain — do not expand hop-by-hop.
 - Consumes one round from the per-request expand budget."""
@@ -142,7 +155,7 @@ Field guidance for reanchor:
 - Choose the entity whose rows the query should primarily return or aggregate over."""
 
 
-_RETURN_INSTRUCTION = """Return ONLY the JSON object — no surrounding prose."""
+_RETURN_INSTRUCTION = """Return ONLY the JSON object — no surrounding prose. Output minified JSON (no whitespace or line breaks); the content and structure are unchanged."""
 
 
 _RETRY_PREAMBLE = """PREVIOUS OUTPUT HAD VALIDATION ERRORS:
@@ -202,7 +215,8 @@ def _build_system_prompt(allowed_actions: List[str]) -> str:
     for the A/B/C/D harness that landed on this design (variant D).
     """
     allowed_set = set(allowed_actions)
-    parts: List[str] = [_PROMPT_INTRO, _DECISION_PROCEDURE, _ACTION_PREAMBLE]
+    procedure = _DECISION_PROCEDURE if "expand_to" in allowed_set else _DECISION_PROCEDURE_NO_EXPAND
+    parts: List[str] = [_PROMPT_INTRO, procedure, _ACTION_PREAMBLE]
     parts.append(
         "Allowed actions this round: " + ", ".join(
             f"`{a}`" for a in allowed_actions

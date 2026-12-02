@@ -20,7 +20,7 @@ from langchain_core.messages import HumanMessage
 from langchain_timbr import kbclient as kb
 from langchain_timbr import identify_concept_context as icc
 from langchain_timbr.ontology_context.context_builder.build_filtered import (
-    _render_relationship_rules_block,
+    _relationship_rule_texts,
 )
 from langchain_timbr.ontology_context.context_builder.concept_prefilter import (
     _gather_candidates,
@@ -262,13 +262,12 @@ def test_filter_relationship_rules_in_subgraph_only():
         ("relationship", "placed_by"): {"selection": ["active customers only"]},
         ("relationship", "not_in_graph"): {"selection": ["excluded"]},
     })
-    block = _render_relationship_rules_block(rs, [_Edge("placed_by")])
-    assert "placed_by" in block
-    assert "active customers only" in block
-    assert "not_in_graph" not in block and "excluded" not in block
+    assert _relationship_rule_texts(rs, [_Edge("placed_by")]) == {
+        "placed_by": "selection_rules: active customers only",
+    }
     # no edges / no rules -> empty
-    assert _render_relationship_rules_block(rs, []) == ""
-    assert _render_relationship_rules_block(_ruleset({}), [_Edge("placed_by")]) == ""
+    assert _relationship_rule_texts(rs, []) == {}
+    assert _relationship_rule_texts(_ruleset({}), [_Edge("placed_by")]) == {}
 
 
 def test_filter_messages_carry_rules_block_in_both_builders():

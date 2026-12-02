@@ -38,6 +38,15 @@ def test_prompt_lines_gated():
     out = om.prompt_lines({"enable_ontology_questions": True})
     assert "ontology_metadata" in out
     assert "metadata model-introspection questions" in out
+    assert "[ontology]" not in out
+
+def test_prompt_lines_names_the_ontology():
+    # Multi-ontology agents list one metadata entry per ontology; each rule must
+    # name its own ontology or the entries are indistinguishable.
+    out = om.prompt_lines({"enable_ontology_questions": True}, "google_analytics_campaigns")
+    assert out.startswith("- `google_analytics_campaigns`.`ontology_metadata`")
+    assert "covers the `google_analytics_campaigns` ontology" in out
+    assert "[ontology]" not in out
 
 # --------------------------------------------------------------------------- #
 # scope detection

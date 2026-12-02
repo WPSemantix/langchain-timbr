@@ -727,14 +727,20 @@ class TestExpandToMinimalBlock:
         assert "props:" not in supplier_block
         assert "measures:" not in supplier_block
         assert "incoming:" not in supplier_block
-        # The named target column `supplier_name` MUST NOT appear (it's a prop).
-        assert "supplier_name" not in supplier_block
+        # The named target column `supplier_name` is not listed as a prop; it
+        # appears only as a question-match hint ("suppliers" in the question).
+        assert [l for l in supplier_block.splitlines() if "supplier_name" in l] == [
+            "question matches: supplier_name (prop)"
+        ]
         # material is on the path from detail frontier (product) to supplier
         # — it should ALSO appear as a minimal block (intermediate concept).
         assert "### material [hop=3]" in second_user
         material_block = second_user.split("### material [hop=3]")[1].split("###")[0]
         assert "props:" not in material_block
-        assert "material_kind" not in material_block   # prop hidden
+        # prop not listed; only the question-match hint ("material") names it
+        assert [l for l in material_block.splitlines() if "material_kind" in l] == [
+            "question matches: material_kind (prop)"
+        ]
         # material's minimal block carries the connecting rel to supplier.
         assert "-[manufactured_by," in material_block
         assert "-> supplier" in material_block

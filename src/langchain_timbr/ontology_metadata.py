@@ -52,7 +52,7 @@ def parse_ontology(concept: str, default: str) -> str:
 # identify_concept extension (config-gated, default OFF for backward compat)
 # --------------------------------------------------------------------------- #
 _PROMPT_LINES = (
-    " (selection_rule: when user asks for metadata model-introspection questions on the ontology definitions: lineage, concepts, views, cubes, properties, relationships, and measures. not for data values or analysis results)\n"
+    " (selection_rule: when user asks for metadata model-introspection questions on the ontology definitions: lineage, concepts, views, cubes, properties, relationships, and measures. not for data values or analysis results[ontology])\n"
 )
 
 def is_enabled(agent_options: dict | None) -> bool:
@@ -65,9 +65,9 @@ def prompt_lines(agent_options: dict | None = None, ontology: str | None = None)
     """Inject the metadata concept lines only when enabled; else empty string."""
     
     if ontology and ontology != "":
-        return "- `" + ontology + "`.`ontology_metadata`" + _PROMPT_LINES.replace("[ontology]", ontology) if is_enabled(agent_options) else ""
+        return "- `" + ontology + "`.`ontology_metadata`" + _PROMPT_LINES.replace("[ontology]", "; covers the `" + ontology + "` ontology and its concepts") if is_enabled(agent_options) else ""
     
-    return "- `ontology_metadata`" + _PROMPT_LINES if is_enabled(agent_options) else ""
+    return "- `ontology_metadata`" + _PROMPT_LINES.replace("[ontology]", "") if is_enabled(agent_options) else ""
 
 # --------------------------------------------------------------------------- #
 # scope + parsing

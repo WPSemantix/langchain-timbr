@@ -1,4 +1,5 @@
 import atexit
+import json
 import logging
 import queue
 import threading
@@ -46,6 +47,8 @@ class AgentLogContext:
     verify_ssl: bool = True
     # Set once the history row is posted (which is what removes the running row).
     history_logged: bool = False
+    # KB examples injected into the prompt: [{"knowledge_base": ..., "example_name": ...}].
+    kb_examples: Optional[list] = None
 
 
 def new_query_id() -> str:
@@ -279,6 +282,16 @@ def log_agent_history(
     if has_results and results is not None:
         post_params["results"] = results
 
+    if ctx.kb_examples:
+        post_params["additional_options"] = _with_option(post_params["additional_options"], "kb_examples", ctx.kb_examples)
+    try:
+        from ..kbclient import rules_used
+        kb_rules = rules_used()
+    except Exception:
+        kb_rules = None
+    if kb_rules:
+        post_params["additional_options"] = _with_option(post_params["additional_options"], "kb_rules", kb_rules)
+
     _dispatch(ctx.url, ctx.token, "/timbr-server/log_agent/history", _clean(post_params), verify_ssl=ctx.verify_ssl)
     ctx.history_logged = True
 
@@ -414,6 +427,43 @@ def get_llm_model(llm) -> Optional[str]:
         except Exception:
             continue
     return None
+
+
+def _with_option(additional_options: Optional[str], key: str, value: Any) -> str:
+    """``additional_options`` (a JSON object string) with ``key`` set; unchanged if it is not JSON."""
+    try:
+        options = json.loads(additional_options or "{}")
+    except (TypeError, ValueError):
+        return additional_options
+    if not isinstance(options, dict):
+        return additional_options
+    options[key] = value
+    return json.dumps(options)
+
+
+def kb_examples_used(memory_ctx) -> Optional[list]:
+    """Which KB examples a resolved memory context put into the prompt (name + KB only)."""
+    examples = getattr(memory_ctx, "kb_examples", None) or []
+    used = [
+        {"knowledge_base": e.get("knowledge_base") or "", "example_name": e.get("example_name") or ""}
+        for e in examples if isinstance(e, dict)
+    ]
+    return used or None
+
+
+def usage_from_result(result: Optional[dict]) -> dict:
+    """All per-call usage of a chain result (its ``*_usage_metadata`` dicts), merged.
+
+    The per-call keys (``generate_sql``, ``answer_question``, ...) differ between
+    chains, so merging keeps every call once.
+    """
+    usage: dict = {}
+    for key, value in (result or {}).items():
+        if key.endswith("usage_metadata") and isinstance(value, dict):
+            for call_key, call_usage in value.items():
+                if isinstance(call_usage, dict):
+                    usage.setdefault(call_key, call_usage)
+    return usage
 
 
 def _sum_token_field(usage_metadata: dict, field: str, fallback_field: Optional[str] = None) -> int:

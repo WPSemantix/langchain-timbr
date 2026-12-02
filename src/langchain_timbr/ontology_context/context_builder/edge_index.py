@@ -67,9 +67,9 @@ class EdgeIndex:
             try:
                 cardinality = self._ontology.cardinality_of(concept, rel.name)
             except Exception:
-                # Conservative fallback if cardinality resolution fails — treat
-                # as 1:N (the validator uses cardinality for ranking only).
-                cardinality = "N:M" if rel.is_mtm else "1:N"
+                # Resolution failed: no evidence either way, so 'unknown'
+                # (never '1:N' — that would claim a proven to-many hop).
+                cardinality = "N:M" if rel.is_mtm else "unknown"
             edges.append(EdgeMeta(
                 from_concept=concept,
                 relationship_name=rel.name,

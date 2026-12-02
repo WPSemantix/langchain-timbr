@@ -7,10 +7,29 @@ from langchain_timbr.utils.timbr_utils import get_timbr_agent_options
 from ..utils.general import parse_list, to_boolean, to_integer, validate_timbr_connection_params, sanitize_results
 from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_utils import run_query, validate_sql, build_server_url, _get_ontology_version
+from ..utils.error_classes import NON_RETRYABLE, classify_error
 from .. import ontology_metadata
-from ..utils.timbr_llm_utils import generate_sql, _wrap_llm_usage
+from ..utils.timbr_llm_utils import generate_sql, repair_sql, CANNOT_FIX, _wrap_llm_usage
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
+
+# Shown to the model when the SQL ran but matched nothing. The tried queries are appended.
+_NO_RESULTS_NOTE = (
+    "The previous SQL returned no rows, or an aggregate matched nothing (zero/null). "
+    "Revise only how its filters match the data:\n"
+    "- A filter value may be stored in a different form. Compare text case-insensitively with LOWER(), and use "
+    "LIKE '%value%' on descriptive text columns (names, titles, descriptions). Keep exact matches on identifier, "
+    "code, numeric and date columns.\n"
+    "- A filter may be on the wrong column. Move it to another column, or add that column as an OR alternative, "
+    "only when the column describes the same thing for the same entity, or its listed values match the filter "
+    "value.\n"
+    "- Keep the question's meaning: do not remove filters and do not add unrelated new ones.\n"
+    "These queries were already tried and returned nothing:\n"
+)
+_RELAXED_RETRY_NOTE = (
+    "Note: the first query returned no rows. This result comes from a retry that may match text values loosely "
+    "(LOWER / LIKE) or filter on an equivalent column (see the SQL). State that assumption in the answer."
+)
 
 class ExecuteTimbrQueryChain(Chain):
     """
@@ -54,6 +73,7 @@ class ExecuteTimbrQueryChain(Chain):
         reasoning_steps: Optional[int] = None,
         debug: Optional[bool] = False,
         enable_trace: Optional[bool] = config.enable_trace,
+        enable_sql_history: Optional[bool] = config.enable_sql_history,
         conversation_id: Optional[str] = None,
         enable_memory: Optional[bool] = config.enable_memory,
         memory_window_size: Optional[int] = config.memory_window_size,
@@ -94,6 +114,7 @@ class ExecuteTimbrQueryChain(Chain):
         :param enable_reasoning: Whether to enable reasoning during SQL generation (default is False).
         :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
         :param enable_trace: Whether to enable trace logging for this chain's operations (default is False).
+        :param enable_sql_history: Whether to write a conversation-history row for this run, for callers that do not go on to GenerateAnswerChain (default is False, env TIMBR_ENABLE_SQL_HISTORY).
         :param conversation_id: Optional conversation ID to associate with this chain's execution for tracking and logging in multi-turn conversations.
         :param kwargs: Additional arguments to pass to the base
         :return: A list of rows from the Timbr query
@@ -185,6 +206,7 @@ class ExecuteTimbrQueryChain(Chain):
             if reasoning_steps is not None and reasoning_steps != self._reasoning_steps:
                 self._reasoning_steps = to_integer(reasoning_steps)
             self._enable_trace = to_boolean(agent_options.get("enable_trace")) if "enable_trace" in agent_options else to_boolean(enable_trace)
+            self._enable_sql_history = to_boolean(agent_options.get("enable_sql_history")) if "enable_sql_history" in agent_options else to_boolean(enable_sql_history)
             self._enable_memory = to_boolean(agent_options.get("enable_memory")) if "enable_memory" in agent_options else to_boolean(enable_memory)
             self._memory_window_size = to_integer(agent_options.get("memory_window_size")) if "memory_window_size" in agent_options else to_integer(memory_window_size)
             self._enable_technical_context = to_boolean(agent_options.get("enable_technical_context")) if "enable_technical_context" in agent_options else to_boolean(enable_technical_context)
@@ -223,6 +245,7 @@ class ExecuteTimbrQueryChain(Chain):
             self._enable_reasoning = to_boolean(enable_reasoning) if enable_reasoning is not None else config.enable_reasoning
             self._reasoning_steps = to_integer(reasoning_steps) if reasoning_steps is not None else config.reasoning_steps
             self._enable_trace = to_boolean(enable_trace)
+            self._enable_sql_history = to_boolean(enable_sql_history)
             self._enable_memory = to_boolean(enable_memory)
             self._memory_window_size = to_integer(memory_window_size)
             self._enable_technical_context = to_boolean(enable_technical_context)
@@ -233,7 +256,7 @@ class ExecuteTimbrQueryChain(Chain):
             self._metadata_context_max_tokens = to_integer(metadata_context_max_tokens)
             self._enable_ontology_questions = to_boolean(enable_ontology_questions)
 
-        self._enable_logging = self._enable_trace
+        self._enable_logging = self._enable_trace or self._enable_sql_history
         self._conversation_id = conversation_id
 
 
@@ -256,12 +279,15 @@ class ExecuteTimbrQueryChain(Chain):
             "schema",
             "concept",
             "error",
+            "error_class",
             "reasoning_status",
             "identify_concept_reason",
             "generate_sql_reason",
             self.usage_metadata_key,
             "conversation_id",
-            "query_id"
+            "query_id",
+            "is_truncated",
+            "row_limit",
         ]
         return list(dict.fromkeys(self.input_keys + base))
 
@@ -366,6 +392,7 @@ class ExecuteTimbrQueryChain(Chain):
         from ..utils.chain_logger import (
             AgentLogContext, new_query_id,
             log_agent_start, log_agent_step, log_chain_trace, _now, _sum_token_field,
+            kb_examples_used, log_agent_history, determine_status, get_llm_type, get_llm_model,
         )
         from ..utils.memory import resolve_memory, MemoryContext, MEMORY_DISABLED
 
@@ -378,6 +405,8 @@ class ExecuteTimbrQueryChain(Chain):
         conversation_id = inputs.get("conversation_id") or self._conversation_id
         usage_metadata = {}
         rows = []
+        # Set when a failure no SQL rewrite can fix (see utils/error_classes).
+        error_class = None
         reasoning_status = None
         identify_concept_reason = None
         generate_sql_reason = None
@@ -433,8 +462,7 @@ class ExecuteTimbrQueryChain(Chain):
             log_agent_start(_log_ctx, ontology_name, schema_name)
             self._owned_log_ctx = _log_ctx
         elif _log_ctx is not None:
-            _log_ctx.retry_count = 0
-            _log_ctx.no_results_retry_count = 0
+            # The parent may already have counted retries of its own on this context.
             # Delegated contexts arrive without an ontology; populate it so
             # running_update_step always has ontology (or agent_name).
             if not _log_ctx.ontology:
@@ -444,6 +472,8 @@ class ExecuteTimbrQueryChain(Chain):
         if _log_ctx and memory_ctx and memory_ctx.is_follow_up:
             _log_ctx.is_follow_up = True
             _log_ctx.parent_query_id = memory_ctx.parent_message_id
+        if _log_ctx and memory_ctx:
+            _log_ctx.kb_examples = kb_examples_used(memory_ctx) or _log_ctx.kb_examples
 
         _chain_start = _now()
         try:
@@ -458,13 +488,26 @@ class ExecuteTimbrQueryChain(Chain):
                     log_agent_step(_log_ctx)
                 _val_start = _now()
                 is_sql_valid, error, sql = validate_sql(sql, self._get_conn_params())
+                error_class = classify_error(error) if not is_sql_valid else None
                 _validate_sql_duration_ms += int((_now() - _val_start).total_seconds() * 1000)
 
             is_infered = False
             iteration = 0
             generated = []
+            # Exact SQL text -> rows it returned. Case-sensitive on purpose: a
+            # literal fix like 'east' -> 'East' is a different query.
+            executed = {}
+            # What the last full generation built its SQL from. Retries after
+            # execution regenerate from it (repair_sql) instead of re-running
+            # concept identification, planner, technical context and reasoning.
+            repair_base = None
+            retry_for_empty = False
+            empty_retry_used = False
 
             while not is_infered and iteration <= self._no_results_max_retries:
+                if error_class in NON_RETRYABLE:
+                    # Permission denied / server unreachable: regenerating cannot help.
+                    break
                 conn_params = self._get_conn_params()
                 if prompt is not None and not sql or not is_sql_valid:
                     # Show identifying_concept step on first iteration when concept is unknown
@@ -476,6 +519,48 @@ class ExecuteTimbrQueryChain(Chain):
                         log_agent_step(_log_ctx)
 
                     _gen_start = _now()
+                if repair_base is not None and (prompt is not None and not sql or not is_sql_valid):
+                    if retry_for_empty:
+                        retry_note = "\n" + error
+                    else:
+                        retry_note = (
+                            f"\nThe previous SQL (`{sql}`) failed with error: {error}. Please generate a corrected "
+                            f"query that achieves the intended result. If no change to the SQL can fix this error, "
+                            f"return exactly {CANNOT_FIX} as the result."
+                        )
+                    repair_res = repair_sql(
+                        question=prompt,
+                        llm=self._llm,
+                        conn_params=repair_base["conn_params"],
+                        current_context=repair_base["context"],
+                        note=repair_base["note"],
+                        retry_note=retry_note,
+                        validate=self._should_validate_sql,
+                        validate_retries=min(2, self._retries),
+                        debug=self._debug,
+                        memory_context=memory_ctx,
+                    )
+                    _generate_sql_chain_duration_ms += int((_now() - _gen_start).total_seconds() * 1000)
+                    usage_metadata = self._summarize_usage_metadata(usage_metadata, repair_res.get("usage_metadata", {}))
+                    if _log_ctx:
+                        # The regeneration for failed SQL (an empty-result retry is already in
+                        # no_results_retry_count), plus the repair's own validation retries.
+                        _log_ctx.retry_count += (0 if retry_for_empty else 1) + (repair_res.get("validation_retry_count") or 0)
+                    if repair_res["cannot_fix"]:
+                        # The model says no SQL change fixes this error: report it as is.
+                        rows = []
+                        break
+                    sql = repair_res["sql"]
+                    is_sql_valid = repair_res["is_sql_valid"]
+                    error = repair_res["error"]
+                    error_class = repair_res["error_class"]
+                    if retry_for_empty:
+                        empty_retry_used = True
+                    retry_for_empty = False
+                    if _log_ctx:
+                        _log_ctx.current_step = "generating_sql"
+                        log_agent_step(_log_ctx)
+                elif prompt is not None and not sql or not is_sql_valid:
                     generate_res = self._generate_sql(prompt, sql, concept_name, schema_name, error, conn_params, memory_context=memory_ctx)
                     _generate_sql_chain_duration_ms += int((_now() - _gen_start).total_seconds() * 1000)
                     _reasoning_duration_ms += generate_res.get("reasoning_duration", 0) or 0
@@ -494,11 +579,20 @@ class ExecuteTimbrQueryChain(Chain):
                         is_sql_valid = True
 
                     error = generate_res.get("error")
+                    error_class = generate_res.get("error_class")
                     identify_concept_reason = generate_res.get("identify_concept_reason")
                     generate_sql_reason = generate_res.get("generate_sql_reason")
                     generate_sql_reasons.extend(generate_res.get("generate_sql_reasons") or [])
                     _gen_meta = generate_res.get("usage_metadata", {})
                     usage_metadata = self._summarize_usage_metadata(usage_metadata, _gen_meta)
+                    if _log_ctx:
+                        _log_ctx.retry_count += generate_res.get("validation_retry_count") or 0
+                    if generate_res.get("generation_context") is not None:
+                        repair_base = {
+                            "context": generate_res["generation_context"],
+                            "note": generate_res.get("generation_note") or "",
+                            "conn_params": conn_params,
+                        }
 
                     if _log_ctx:
                         if concept_name:
@@ -508,7 +602,12 @@ class ExecuteTimbrQueryChain(Chain):
                         _log_ctx.current_step = "generating_sql"
                         log_agent_step(_log_ctx)
 
-                is_sql_not_tried = not any(sql.lower().strip() == gen.lower().strip() for gen in generated)
+                if error_class in NON_RETRYABLE:
+                    rows = []
+                    break
+
+                sql_key = (sql or "").strip()
+                is_sql_not_tried = sql_key not in executed
 
                 if _log_ctx:
                     _log_ctx.current_step = "executing_query"
@@ -525,13 +624,34 @@ class ExecuteTimbrQueryChain(Chain):
                         cache=None,
                     )
                     is_infered = True
+                elif not is_sql_valid:
+                    rows = []
+                elif is_sql_not_tried:
+                    run_error = None
+                    try:
+                        rows = run_query(
+                            sql,
+                            conn_params,
+                            llm_prompt=prompt,
+                            use_query_limit=True,
+                        )
+                    except Exception as e:
+                        if classify_error(e) in NON_RETRYABLE:
+                            raise
+                        # Failed at execution although it validated (cast, division,
+                        # datasource-side error): repair it like an invalid query.
+                        rows = []
+                        run_error = f"The query failed when executed with error: {e}"
+                    executed[sql_key] = {"rows": rows, "error": run_error}
+                    if run_error:
+                        error = run_error
+                        is_sql_valid = False
                 else:
-                    rows = run_query(
-                        sql,
-                        conn_params,
-                        llm_prompt=prompt,
-                        use_query_limit=True,
-                    ) if is_sql_valid and is_sql_not_tried else []
+                    # Same SQL as an earlier iteration: keep what it returned.
+                    rows = executed[sql_key]["rows"]
+                    if executed[sql_key]["error"]:
+                        error = executed[sql_key]["error"]
+                        is_sql_valid = False
 
                 if iteration < self._no_results_max_retries:
                     # If no rows are returned and we should infer the result, we will try to re-generate the SQL query
@@ -540,9 +660,9 @@ class ExecuteTimbrQueryChain(Chain):
                             generated.append(sql)
                             # If the SQL is valid but no rows are returned, create an error message to be sent to the LLM
                             if is_sql_valid:
-                                error = "The query returned no rows, or an aggregate matched nothing (zero/null). Please revise the SQL considering if the question was ambiguous (e.g., which ID or name to use), try use alternative columns in the WHERE clause part in a way that could match the user's intent, without adding new columns with new filters."
-                                error += "\nConsider that these queries already generated and returned no results:\n" + "\n".join(generated)
+                                error = _NO_RESULTS_NOTE + "\n".join(generated)
                                 is_sql_valid = False
+                                retry_for_empty = True
                             if _log_ctx:
                                 _log_ctx.no_results_retry_count += 1
                                 _log_ctx.current_step = "retrying"
@@ -555,6 +675,10 @@ class ExecuteTimbrQueryChain(Chain):
                 iteration += 1
 
             final_error = error if not is_sql_valid else None
+            if empty_retry_used and not final_error and not self._has_no_meaningful_results(rows, sql):
+                # The rows come from a retry allowed to relax matching; the answer step
+                # reads generate_sql_reason, so it can state that assumption.
+                generate_sql_reason = f"{generate_sql_reason}\n\n{_RELAXED_RETRY_NOTE}" if generate_sql_reason else _RELAXED_RETRY_NOTE
 
             _total_duration_ms = int((_now() - _chain_start).total_seconds() * 1000)
             _chain_ctx["duration"]["ExecuteTimbrQueryChain"] = _total_duration_ms
@@ -592,14 +716,70 @@ class ExecuteTimbrQueryChain(Chain):
                 "schema": schema_name,
                 "concept": concept_name,
                 "error": final_error,
+                "error_class": error_class if final_error else None,
                 "reasoning_status": reasoning_status,
                 "identify_concept_reason": identify_concept_reason,
                 "generate_sql_reason": generate_sql_reason,
                 self.usage_metadata_key: usage_metadata,
                 "conversation_id": conversation_id or (_log_ctx.query_id if _log_ctx else None),
+                # The query returned as many rows as its limit allows: more may exist.
+                "is_truncated": bool(self._max_limit and rows and len(rows) >= self._max_limit),
+                "row_limit": self._max_limit,
             }
 
-            if _log_ctx:
+            if _log_ctx and _log_ctx.enable_trace:
+                from datetime import timedelta
+
+                def _usage_subset(prefixes):
+                    return {
+                        k: v for k, v in (usage_metadata or {}).items()
+                        if isinstance(v, dict) and any(k.startswith(p) for p in prefixes)
+                    }
+
+                # --- Synthetic sub-step trace rows (reasoning / validate /
+                # context-builder). Each reports its measured duration by
+                # back-dating start_time; tokens are the subset of usage_metadata
+                # attributable to that step. Only emitted when the step actually ran.
+                _substeps = []  # (chain_type, duration_ms, usage, chain_output)
+                if _reasoning_duration_ms:
+                    _substeps.append((
+                        "ReasoningStep",
+                        _reasoning_duration_ms,
+                        _usage_subset(("sql_reasoning_step_", "generate_sql_reasoning_step_")),
+                        {"generate_sql_reasons": generate_sql_reasons},
+                    ))
+
+                _validate_usage = _usage_subset(("generate_sql_validation_regen_",))
+                if _validate_sql_duration_ms or _validate_usage:
+                    _substeps.append((
+                        "ValidationStep",
+                        _validate_sql_duration_ms,
+                        _validate_usage,  # tokens only when an LLM regen actually occurred
+                        {"validated": True},
+                    ))
+
+                _ctx_usage = _usage_subset(("memory_context", "technical_context", "metadata_context"))
+                _ctx_total_ms = (
+                    _memory_context_duration_ms
+                    + _technical_context_duration_ms
+                    + _metadata_context_duration_ms
+                )
+                if _ctx_total_ms or _ctx_usage:
+                    _substeps.append((
+                        "ContextBuilderStep",
+                        _ctx_total_ms,
+                        _ctx_usage,
+                        {
+                            "memory_context_duration": _memory_context_duration_ms,
+                            "technical_context_duration": _technical_context_duration_ms,
+                            "metadata_context_duration": _metadata_context_duration_ms,
+                        },
+                    ))
+
+                # The chain row carries only the tokens no sub-step row reports, so the
+                # trace rows of a run add up to its history total instead of counting
+                # the sub-steps twice.
+                _in_substeps = {k for _, _, step_usage, _ in _substeps for k in step_usage}
                 log_chain_trace(
                     ctx=_log_ctx,
                     chain_type="ExecuteTimbrQueryChain",
@@ -614,72 +794,54 @@ class ExecuteTimbrQueryChain(Chain):
                     rows_returned=len(rows) if rows else 0,
                     error=final_error,
                     reasoning_status=reasoning_status,
-                    usage_metadata=usage_metadata,
+                    usage_metadata={k: v for k, v in (usage_metadata or {}).items() if k not in _in_substeps},
                 )
-
-                # --- Synthetic sub-step trace rows (reasoning / validate /
-                # context-builder). Each reports its measured duration by
-                # back-dating start_time; tokens are the subset of usage_metadata
-                # attributable to that step. All are opt-in via enable_trace and
-                # only emitted when the step actually ran.
-                if _log_ctx.enable_trace:
-                    from datetime import timedelta
-
-                    def _usage_subset(prefixes):
-                        return {
-                            k: v for k, v in (usage_metadata or {}).items()
-                            if isinstance(v, dict) and any(k.startswith(p) for p in prefixes)
-                        }
-
-                    def _emit_substep(chain_type, duration_ms, step_usage, chain_output):
-                        log_chain_trace(
-                            ctx=_log_ctx,
-                            chain_type=chain_type,
-                            start_time=_now() - timedelta(milliseconds=duration_ms or 0),
-                            status="failed" if final_error else "completed",
-                            question=prompt,
-                            ontology=ontology_name,
-                            concept=concept_name,
-                            schema=schema_name,
-                            chain_output=chain_output,
-                            reasoning_status=reasoning_status,
-                            usage_metadata=step_usage,
-                        )
-
-                    if _reasoning_duration_ms:
-                        _emit_substep(
-                            "ReasoningStep",
-                            _reasoning_duration_ms,
-                            _usage_subset(("sql_reasoning_step_", "generate_sql_reasoning_step_")),
-                            {"generate_sql_reasons": generate_sql_reasons},
-                        )
-
-                    _validate_usage = _usage_subset(("generate_sql_validation_regen_",))
-                    if _validate_sql_duration_ms or _validate_usage:
-                        _emit_substep(
-                            "ValidationStep",
-                            _validate_sql_duration_ms,
-                            _validate_usage,  # tokens only when an LLM regen actually occurred
-                            {"validated": True},
-                        )
-
-                    _ctx_usage = _usage_subset(("memory_context", "technical_context", "metadata_context"))
-                    _ctx_total_ms = (
-                        _memory_context_duration_ms
-                        + _technical_context_duration_ms
-                        + _metadata_context_duration_ms
+                for chain_type, duration_ms, step_usage, chain_output in _substeps:
+                    log_chain_trace(
+                        ctx=_log_ctx,
+                        chain_type=chain_type,
+                        start_time=_now() - timedelta(milliseconds=duration_ms or 0),
+                        status="failed" if final_error else "completed",
+                        question=prompt,
+                        ontology=ontology_name,
+                        concept=concept_name,
+                        schema=schema_name,
+                        chain_output=chain_output,
+                        reasoning_status=reasoning_status,
+                        usage_metadata=step_usage,
                     )
-                    if _ctx_total_ms or _ctx_usage:
-                        _emit_substep(
-                            "ContextBuilderStep",
-                            _ctx_total_ms,
-                            _ctx_usage,
-                            {
-                                "memory_context_duration": _memory_context_duration_ms,
-                                "technical_context_duration": _technical_context_duration_ms,
-                                "metadata_context_duration": _metadata_context_duration_ms,
-                            },
-                        )
+
+            if self._enable_sql_history and _log_ctx and not _log_ctx.history_logged:
+                # The caller is not going on to GenerateAnswerChain (which writes the
+                # history row itself), so this run's row is written here.
+                _durations = _chain_ctx["duration"]
+                log_agent_history(
+                    ctx=_log_ctx,
+                    ontology=ontology_name or _log_ctx.ontology,
+                    schema=schema_name,
+                    concept=concept_name,
+                    generated_sql=sql,
+                    rows_returned=len(rows) if rows is not None else None,
+                    status=determine_status(rows, final_error),
+                    failed_at_step=_log_ctx.current_step if final_error else None,
+                    error=final_error,
+                    reasoning_status=reasoning_status,
+                    usage_metadata=usage_metadata,
+                    answer_generated=False,
+                    llm_type=get_llm_type(self._llm),
+                    llm_model=get_llm_model(self._llm),
+                    identify_concept_reason=identify_concept_reason,
+                    generate_sql_reason=generate_sql_reasons[0]["reason"] if generate_sql_reasons else generate_sql_reason,
+                    generate_sql_reasons=generate_sql_reasons or None,
+                    identify_concept_chain_duration=_durations.get("IdentifyTimbrConceptChain"),
+                    generate_sql_chain_duration=_durations.get("GenerateTimbrSqlChain"),
+                    reasoning_duration=_durations.get("reasoning"),
+                    validate_sql_duration=_durations.get("validate_sql"),
+                    memory_context_duration=_durations.get("memory_context"),
+                    technical_context_duration=_durations.get("technical_context"),
+                    metadata_context_duration=_durations.get("metadata_context"),
+                    has_results=not self._has_no_meaningful_results(rows, sql),
+                )
 
             if "query_id" not in result:
                 result["query_id"] = _log_ctx.query_id if _log_ctx else None
