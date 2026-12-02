@@ -393,6 +393,7 @@ class ExecuteTimbrQueryChain(Chain):
             AgentLogContext, new_query_id,
             log_agent_start, log_agent_step, log_chain_trace, _now, _sum_token_field,
             kb_examples_used, log_agent_history, determine_status, get_llm_type, get_llm_model,
+            query_corrected_options,
         )
         from ..utils.memory import resolve_memory, MemoryContext, MEMORY_DISABLED
 
@@ -411,6 +412,7 @@ class ExecuteTimbrQueryChain(Chain):
         identify_concept_reason = None
         generate_sql_reason = None
         generate_sql_reasons = []
+        query_corrected = None
         _generate_sql_chain_duration_ms = 0
         _reasoning_duration_ms = 0
         _identify_concept_chain_duration_ms = 0
@@ -583,6 +585,8 @@ class ExecuteTimbrQueryChain(Chain):
                     identify_concept_reason = generate_res.get("identify_concept_reason")
                     generate_sql_reason = generate_res.get("generate_sql_reason")
                     generate_sql_reasons.extend(generate_res.get("generate_sql_reasons") or [])
+                    if generate_res.get("query_corrected"):
+                        query_corrected = generate_res["query_corrected"]
                     _gen_meta = generate_res.get("usage_metadata", {})
                     usage_metadata = self._summarize_usage_metadata(usage_metadata, _gen_meta)
                     if _log_ctx:
@@ -795,6 +799,7 @@ class ExecuteTimbrQueryChain(Chain):
                     error=final_error,
                     reasoning_status=reasoning_status,
                     usage_metadata={k: v for k, v in (usage_metadata or {}).items() if k not in _in_substeps},
+                    additional_options=query_corrected_options(query_corrected),
                 )
                 for chain_type, duration_ms, step_usage, chain_output in _substeps:
                     log_chain_trace(

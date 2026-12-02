@@ -371,9 +371,8 @@ def test_validation_retry_carries_the_error_but_no_stale_reason(harness):
     result = _run(harness, llm, rules=_ruleset(), validate=[(False, "syntax error near DATE")])
 
     assert "syntax error near DATE" in _gen_renders(harness)[1]["note"]
-    assert result["generate_sql_reason"] == (
-        "because\n\nAdjusted after validation error: syntax error near DATE"
-    )
+    assert result["generate_sql_reason"] == "because\n\nAdjusted query after validation"
+    assert result["query_corrected"] == "syntax error near DATE"
     steps = [entry["step"] for entry in result["generate_sql_reasons"]]
     assert steps == ["generate_sql"], f"retry should not append a re-derived reason, got {steps}"
 

@@ -28,13 +28,6 @@ def _init_chain_context(ctx: Optional[dict]) -> dict:
     return ctx
 
 
-def _track_rules_used():
-    # Imported here: kbclient imports from utils, so a module-level import would be circular.
-    from ..kbclient import track_rules_used
-
-    return track_rules_used()
-
-
 class Chain(Runnable):
     """
     Compatibility base class that mimics the legacy langchain.chains.base.Chain
@@ -151,14 +144,12 @@ class Chain(Runnable):
         self._received_chain_context = _init_chain_context(input.get("chain_context"))
         owns_scope = self._enter_question_scope()
         try:
-            # Records which KB rules the question used, for its history row.
-            with _track_rules_used():
-                if _LANGSMITH_AVAILABLE:
-                    with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                        result = self._call_with_log_closure(input)
-                        rt.end(outputs=result)
-                        return result
-                return self._call_with_log_closure(input)
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
+                    result = self._call_with_log_closure(input)
+                    rt.end(outputs=result)
+                    return result
+            return self._call_with_log_closure(input)
         finally:
             self._exit_question_scope(owns_scope)
 
@@ -167,12 +158,11 @@ class Chain(Runnable):
         self._received_chain_context = _init_chain_context(input.get("chain_context"))
         owns_scope = self._enter_question_scope()
         try:
-            with _track_rules_used():
-                if _LANGSMITH_AVAILABLE:
-                    with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                        result = self._call_with_log_closure(input)
-                        rt.end(outputs=result)
-                        return result
-                return self._call_with_log_closure(input)
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
+                    result = self._call_with_log_closure(input)
+                    rt.end(outputs=result)
+                    return result
+            return self._call_with_log_closure(input)
         finally:
             self._exit_question_scope(owns_scope)

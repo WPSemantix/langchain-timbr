@@ -284,13 +284,6 @@ def log_agent_history(
 
     if ctx.kb_examples:
         post_params["additional_options"] = _with_option(post_params["additional_options"], "kb_examples", ctx.kb_examples)
-    try:
-        from ..kbclient import rules_used
-        kb_rules = rules_used()
-    except Exception:
-        kb_rules = None
-    if kb_rules:
-        post_params["additional_options"] = _with_option(post_params["additional_options"], "kb_rules", kb_rules)
 
     _dispatch(ctx.url, ctx.token, "/timbr-server/log_agent/history", _clean(post_params), verify_ssl=ctx.verify_ssl)
     ctx.history_logged = True
@@ -439,6 +432,11 @@ def _with_option(additional_options: Optional[str], key: str, value: Any) -> str
         return additional_options
     options[key] = value
     return json.dumps(options)
+
+
+def query_corrected_options(query_corrected: Optional[str]) -> str:
+    """Trace ``additional_options`` recording the validation error a query was corrected for."""
+    return _with_option("{}", "query_corrected", query_corrected) if query_corrected else "{}"
 
 
 def kb_examples_used(memory_ctx) -> Optional[list]:

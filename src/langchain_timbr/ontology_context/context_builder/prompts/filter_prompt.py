@@ -72,7 +72,7 @@ Use this when you can construct the SQL traversal from concepts already in the `
 ```json
 {
   "action": "build_path",
-  "conditions": ["<each entity or condition in the question, at most 8 words> -> <path_id that covers it>", ...],
+  "conditions": ["<each entity or condition in the question, ideally ≤8 words, longer only if needed to keep the condition whole> -> <path_id that covers it>", ...],
   "selected_concepts": ["<concept>", ...],
   "selected_properties": ["<concept>.<property>", ...],
   "selected_paths": [

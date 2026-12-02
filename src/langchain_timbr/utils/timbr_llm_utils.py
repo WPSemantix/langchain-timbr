@@ -55,8 +55,11 @@ def _append_rules_subblock(text: str, rules_txt: str) -> str:
     return text + "\n" + indented
 
 # Plan 11 B: appended (never replacing server text) when config.short_reasons is on.
-SHORT_REASON_IDENTIFY = "Keep 'reason' to at most 12 words."
-SHORT_REASON_SQL = "Keep 'reason' to one sentence of at most 25 words."
+# Soft targets: a hard "at most N" made models drop the deciding detail to fit.
+SHORT_REASON_IDENTIFY = (
+    "Keep 'reason' brief: ideally ≤12 words, longer only if needed to name what decided the choice."
+)
+SHORT_REASON_SQL = "Keep 'reason' to one sentence, ideally ≤25 words, longer only if needed to keep it complete."
 
 
 def _append_short_reason(prompt: Any, line: str) -> None:
@@ -2837,6 +2840,7 @@ def handle_validate_generate_sql(
 
 # What a retry returns when no SQL change can fix the error it was shown.
 CANNOT_FIX = "CANNOT_FIX"
+_QUERY_ADJUSTED_NOTE = "Adjusted query after validation"
 
 
 def repair_sql(
@@ -3065,6 +3069,7 @@ def generate_sql(
     sql_query = None
     generate_sql_reason = None
     generate_sql_reasons = []
+    query_corrected = None
     _ctx_builder_durations = {}
     # Degradations the context builders swallow so SQL generation can proceed. Reported back
     # to the caller so the chain trace can show why a prompt came out thinner than expected.
@@ -3208,11 +3213,13 @@ def generate_sql(
             )
             if _validation_errors:
                 # The retry returns SQL only, so the reason on hand was written
-                # for the query it replaced. Keep it and say what changed.
-                _adjusted = "Adjusted after validation error: " + "; ".join(
+                # for the query it replaced. Keep it and say that it changed; the
+                # raw DB error stays out of the reason (it reaches the answer
+                # prompt) and goes to the chain trace as ``query_corrected``.
+                generate_sql_reason = f"{generate_sql_reason}\n\n{_QUERY_ADJUSTED_NOTE}" if generate_sql_reason else _QUERY_ADJUSTED_NOTE
+                query_corrected = "; ".join(
                     dict.fromkeys(str(e)[:300] for e in _validation_errors if e)
-                )
-                generate_sql_reason = f"{generate_sql_reason}\n\n{_adjusted}" if generate_sql_reason else _adjusted
+                ) or None
     except TimeoutError as e:
         error = f"LLM call timed out: {str(e)}"
         raise Exception(error)
@@ -3245,6 +3252,8 @@ def generate_sql(
         "generation_context": _reasoning_context.get("current_context") or sql_gen_context,
         "generation_note": _reasoning_context.get("note", note),
         "validation_retry_count": len(_validation_errors),
+        # The validation errors the returned SQL was corrected for (trimmed), for the chain trace.
+        "query_corrected": query_corrected,
     }
 
 

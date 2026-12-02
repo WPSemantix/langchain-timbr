@@ -347,16 +347,12 @@ class TimbrSqlAgent(Runnable):
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Run the agent and return results."""
-        from ..kbclient import track_rules_used
-
-        # Spans the failure row the agent itself may write, not only the chain's run.
-        with track_rules_used():
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
-                    result = self._invoke_impl(input)
-                    rt.end(outputs=result)
-                    return result
-            return self._invoke_impl(input)
+        if _LANGSMITH_AVAILABLE:
+            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                result = self._invoke_impl(input)
+                rt.end(outputs=result)
+                return result
+        return self._invoke_impl(input)
 
     def _invoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input
@@ -390,15 +386,12 @@ class TimbrSqlAgent(Runnable):
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Async version of invoke."""
-        from ..kbclient import track_rules_used
-
-        with track_rules_used():
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
-                    result = await self._ainvoke_impl(input)
-                    rt.end(outputs=result)
-                    return result
-            return await self._ainvoke_impl(input)
+        if _LANGSMITH_AVAILABLE:
+            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                result = await self._ainvoke_impl(input)
+                rt.end(outputs=result)
+                return result
+        return await self._ainvoke_impl(input)
 
     async def _ainvoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input

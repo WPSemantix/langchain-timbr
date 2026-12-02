@@ -1111,7 +1111,7 @@ def _step1_with_validation_retries(
 
     # Split any fork mis-packed into one path_id into separate linear paths so
     # both validation and rebuild see clean linear chains (see split_branching_paths).
-    step1.selected_paths = split_branching_paths(step1.selected_paths, anchor)
+    step1.selected_paths = _drop_empty_paths(split_branching_paths(step1.selected_paths, anchor))
 
     errors = validate_paths(
         step1.selected_paths,
@@ -1143,7 +1143,7 @@ def _step1_with_validation_retries(
             # planner switches to expand_to/reanchor on retry, propagate that.
             if getattr(step1, "action", "build_path") != "build_path":
                 return step1, []
-            step1.selected_paths = split_branching_paths(step1.selected_paths, anchor)
+            step1.selected_paths = _drop_empty_paths(split_branching_paths(step1.selected_paths, anchor))
             errors = validate_paths(
                 step1.selected_paths,
                 anchor=anchor,
@@ -1352,6 +1352,13 @@ def _resolve_no_paths_fallback(
         accepted_overrides=accepted_overrides, stats=stats,
         warnings=warnings, effective_anchor=effective_anchor,
     )
+
+
+def _drop_empty_paths(paths: List[SelectedPath]) -> List[SelectedPath]:
+    """A path with no segments is the planner saying "anchor only" — the same
+    as ``selected_paths: []``. Drop it so it reaches the anchor-only branch
+    instead of failing validation and burning a retry."""
+    return [p for p in paths if p.segments]
 
 
 def _valid_paths(

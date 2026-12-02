@@ -129,7 +129,7 @@ class TestGrammarNarrowing:
 
     def test_build_path_asks_for_conditions_not_purpose(self):
         sys_prompt = _build_system_prompt(["build_path"])
-        assert '"conditions": ["<each entity or condition in the question, at most 8 words>' in sys_prompt
+        assert '"conditions": ["<each entity or condition in the question, ideally ≤8 words, longer only if needed to keep the condition whole>' in sys_prompt
         assert '"purpose"' not in sys_prompt
 
     def test_parser_ignores_conditions_and_missing_purpose(self):
@@ -678,6 +678,33 @@ class TestRetryFallbackCascade:
         assert result.validated_paths == []
         assert result.filtered_concepts == {"customer"}
         assert result.stats["first_pass_valid"] is True
+
+    def test_segmentless_path_is_anchor_only_without_retry(self):
+        """A path with ``segments: []`` means the same as ``selected_paths: []``:
+        anchor-only on the first pass, with no validation retry."""
+        ontology = _simple_ontology()
+        from dataclasses import replace
+        cfg = replace(self._cfg(), metadata_context_dynamic_retry=2)
+        llm = ScriptedLLM([
+            json.dumps({
+                "action": "build_path",
+                "selected_concepts": ["customer"],
+                "selected_paths": [{"path_id": "P1", "segments": [], "is_recursive": False}],
+            }),
+        ])
+        result = _bf.build_filtered_metadata(
+            question="list 10 customer names",
+            anchor="customer",
+            ontology=ontology,
+            llm=llm,
+            config=cfg,
+            graph_depth=2,
+        )
+        assert len(llm.calls) == 1
+        assert result.stats["resolved_by"] == "llm_paths_anchor_only"
+        assert result.stats["first_pass_valid"] is True
+        assert not result.stats.get("retry_used")
+        assert result.filtered_concepts == {"customer"}
 
     def test_retry_exhausted_no_concepts_not_degraded_routes_to_anchor_only(self):
         """Retry exhausted AND selected_concepts empty, with a NON-degraded

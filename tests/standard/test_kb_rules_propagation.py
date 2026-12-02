@@ -418,9 +418,10 @@ def test_validation_retry_keeps_the_reasoning_feedback(flow):
     assert CRITIQUE in retry["note"]
     assert "column party_nme not found" in retry["note"]
     assert res["sql"] == SQL_VALIDATED
-    assert res["generate_sql_reason"] == (
-        f"{REGEN_REASON}\n\nAdjusted after validation error: column party_nme not found"
-    )
+    # The reason (read by the answer prompt) says only that the query changed;
+    # the raw DB error goes to the chain trace via ``query_corrected``.
+    assert res["generate_sql_reason"] == f"{REGEN_REASON}\n\nAdjusted query after validation"
+    assert res["query_corrected"] == "column party_nme not found"
 
 
 def test_reasoning_status_is_the_evaluators_verdict(flow):

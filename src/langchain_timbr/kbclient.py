@@ -19,15 +19,13 @@ package depends on it, and it depends only on ``config``, ``run_query``, and
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import hashlib
 import logging
 import random
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple
 
@@ -137,8 +135,6 @@ class RuleSet:
     by_target: Dict[Tuple[str, str], Dict[str, List[str]]]
     kb_names: Tuple[str, ...]
     version: Optional[datetime]
-    # Rule text -> (knowledge_base, rule_name), to record which rules a question used.
-    sources: Dict[str, Tuple[str, str]] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         return not self.by_target
@@ -168,7 +164,6 @@ class RuleSet:
                 texts = bucket.get(kind)
                 if texts:
                     out.setdefault(kind, []).extend(texts)
-        _note_rules_used(self, out)
         return out
 
 
@@ -851,7 +846,6 @@ def _load_rules(kb_set: FrozenSet[str], conn_params: Dict[str, Any]) -> RuleSet:
         return RuleSet(by_target={}, kb_names=tuple(sorted(kb_set)), version=None)
 
     by_target: Dict[Tuple[str, str], Dict[str, List[str]]] = {}
-    sources: Dict[str, Tuple[str, str]] = {}
     for row in rows or []:
         target_type = (row.get("target_type") or "").strip().lower()
         target_name = (row.get("target_name") or "").strip().lower()
@@ -862,58 +856,12 @@ def _load_rules(kb_set: FrozenSet[str], conn_params: Dict[str, Any]) -> RuleSet:
             continue
         bucket = by_target.setdefault((target_type, target_name), {})
         bucket.setdefault(kind, []).append(text.strip())
-        sources.setdefault(text.strip(), (row.get("knowledge_base") or "", row.get("rule_name") or ""))
 
     return RuleSet(
         by_target=by_target,
         kb_names=tuple(sorted(kb_set)),
         version=_max_changed_on(rows or []),
-        sources=sources,
     )
-
-
-# --------------------------------------------------------------------------- #
-# Which rules a question used (for the history row)
-# --------------------------------------------------------------------------- #
-# (knowledge_base, rule_name) -> None, insertion-ordered; None when not tracking.
-_rules_used: contextvars.ContextVar[Optional[Dict[Tuple[str, str], None]]] = contextvars.ContextVar(
-    "kb_rules_used", default=None
-)
-
-
-def _note_rules_used(ruleset: "RuleSet", rendered: Dict[str, List[str]]) -> None:
-    used = _rules_used.get()
-    if used is None or not ruleset.sources:
-        return
-    for texts in rendered.values():
-        for text in texts:
-            source = ruleset.sources.get(text)
-            if source:
-                used[source] = None
-
-
-@contextlib.contextmanager
-def track_rules_used():
-    """Collect the rules handed to a prompt (``RuleSet.rules_for``) while inside.
-
-    Nested use joins the outer collection, so one question records once.
-    """
-    if _rules_used.get() is not None:
-        yield
-        return
-    token = _rules_used.set({})
-    try:
-        yield
-    finally:
-        _rules_used.reset(token)
-
-
-def rules_used() -> Optional[List[Dict[str, str]]]:
-    """The rules used so far in the current question: ``[{"knowledge_base", "rule_name"}]``."""
-    used = _rules_used.get()
-    if not used:
-        return None
-    return [{"knowledge_base": kb, "rule_name": name} for kb, name in used]
 
 
 def render_object_rules(rules: Dict[str, List[str]], *, indent: str = "") -> str:

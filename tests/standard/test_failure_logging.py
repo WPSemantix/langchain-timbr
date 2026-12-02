@@ -189,3 +189,11 @@ class TestAgent:
         agent.invoke({"input": "a question"})
 
         assert len(_of(posts, HISTORY)) == 1
+
+
+def test_query_corrected_options_carries_the_validation_error():
+    import json
+    from langchain_timbr.utils.chain_logger import query_corrected_options
+
+    assert json.loads(query_corrected_options("column x not found")) == {"query_corrected": "column x not found"}
+    assert query_corrected_options(None) == "{}"

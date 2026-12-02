@@ -283,6 +283,7 @@ class GenerateTimbrSqlChain(Chain):
         from ..utils.chain_logger import (
             AgentLogContext, new_query_id, _now,
             log_agent_start, log_agent_step, log_chain_trace, _sum_token_field,
+            query_corrected_options,
         )
         from ..utils.memory import resolve_memory, MemoryContext, MEMORY_DISABLED
 
@@ -478,6 +479,7 @@ class GenerateTimbrSqlChain(Chain):
                 error=error if not is_sql_valid else None,
                 reasoning_status=reasoning_status,
                 usage_metadata=usage_metadata,
+                additional_options=query_corrected_options(generate_res.get("query_corrected")),
             )
 
         return sanitize_results(self.output_keys, result)
