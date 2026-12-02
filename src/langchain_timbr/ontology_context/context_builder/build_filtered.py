@@ -26,6 +26,7 @@ envelope) is stable; only the LLM contract changes.
 from __future__ import annotations
 
 import logging
+from itertools import combinations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
@@ -36,8 +37,18 @@ from .concept_prefilter import (
     should_trigger_concept_prefilter,
 )
 from .edge_index import EdgeIndex
-from .fallback import generate_fallback_paths
+from .fallback import _to_selected_path, generate_fallback_paths
 from .llm_filter import run_step1_filter, run_step1_retry
+from .routes import (
+    PAIR_CAP,
+    ROUTES_PER_PAIR,
+    ROUTES_PER_TARGET,
+    build_adjacency,
+    find_routes,
+    format_route,
+    question_matcher,
+    route_concepts,
+)
 from .menu_builder import (
     MenuEntry,
     build_hop_map,
@@ -57,33 +68,25 @@ from .rebuild import (
     collect_path_relationships,
     is_path_prompt_degraded,
 )
-from .subgraph import retrieve_subgraph, serialize_compact_ddl
+from .subgraph import question_matches, retrieve_subgraph, serialize_compact_ddl
 from ...kbclient import render_object_rules
 
 
-def _render_relationship_rules_block(rules, edges) -> str:
-    """Render SELECTION_RULE text for relationships present in the subgraph.
-
-    Only relationships actually in ``edges`` are considered (in-subgraph scope),
-    and only those with a rule contribute. Returns "" when there is nothing to
-    render, keeping the filter prompt byte-identical when no rules apply.
-    """
+def _relationship_rule_texts(rules, edges) -> Dict[str, str]:
+    """``{relationship -> rendered SELECTION rules}`` for relationships in the
+    subgraph (in-subgraph scope); relationships without a rule are absent. The
+    serializer annotates them on the ``rels:`` line that uses the relationship."""
     if rules is None or rules.is_empty() or not edges:
-        return ""
-    seen: set = set()
-    parts: List[str] = []
+        return {}
+    out: Dict[str, str] = {}
     for edge in edges:
         name = getattr(edge, "relationship_name", None)
-        if not name or name in seen:
+        if not name or name in out:
             continue
-        seen.add(name)
         txt = render_object_rules(rules.rules_for(name, ("relationship",), {"selection"}))
         if txt:
-            indented = "\n".join("  " + line for line in txt.split("\n"))
-            parts.append(f"- `{name}`:\n{indented}")
-    if not parts:
-        return ""
-    return "Relationship selection rules:\n" + "\n".join(parts)
+            out[name] = txt
+    return out
 
 
 # Rule kinds that can tie a term in the question to a concept. VALIDATION rules
@@ -91,31 +94,39 @@ def _render_relationship_rules_block(rules, edges) -> str:
 _PLANNER_CONCEPT_RULE_KINDS = ("selection", "instruction")
 
 
-def _render_concept_rules_block(rules, concept_names, ontology, anchor=None) -> str:
-    """Render the rules of the concepts the planner is choosing among.
+def _concept_rule_texts(rules, concept_names, ontology, anchor=None) -> Dict[str, str]:
+    """``{concept -> rendered rules}`` for the concepts the planner is choosing among.
 
     A rule is often the only link between a term in the question and a concept
     ("guest means provider"). Without it the planner sees no reason to keep the
     path to that concept, and the SQL generator then gets neither its columns
     nor its rules. Rules of a sub-type that is not listed itself are shown under
-    its nearest listed ancestor. Returns "" when nothing applies, keeping the
-    filter prompt byte-identical.
+    its nearest listed ancestor. Concepts without rules are absent.
 
-    ``anchor`` and its sub-types are left out: their rules already decided
-    concept selection and say nothing about which joins are needed — shown
-    here, a synonym rule on the anchor made the planner re-anchor away from it.
-    The anchor still takes part in the sub-type lookup, or its rules would be
-    re-attached under its own parent.
+    ``anchor`` gets only its own and its sub-types' SELECTION rules, under a
+    label saying they were used to choose it. Shown unlabelled (before the
+    planner saw sub-types and the identify reason), a synonym rule on the anchor
+    made it re-anchor away. The anchor still takes part in the sub-type lookup,
+    or its rules would be re-attached under its own parent.
     """
     if rules is None or rules.is_empty() or not concept_names:
-        return ""
+        return {}
     names = list(dict.fromkeys(concept_names))
     subtype_rules = _subtype_rules_by_candidate(
         names, ontology, rules, kinds=_PLANNER_CONCEPT_RULE_KINDS,
     )
-    parts: List[str] = []
+    out: Dict[str, str] = {}
     for name in names:
         if name == anchor:
+            anchor_lines = [
+                render_object_rules(rules.rules_for(name, ("concept", "view", "cube"), ("selection",))),
+                *_subtype_rules_by_candidate(names, ontology, rules, kinds=("selection",)).get(name, []),
+            ]
+            anchor_txt = "\n".join(filter(None, anchor_lines))
+            if anchor_txt:
+                out[name] = "rules used to choose this anchor:\n" + "\n".join(
+                    "  " + line for line in anchor_txt.split("\n")
+                )
             continue
         lines = [
             render_object_rules(
@@ -125,19 +136,8 @@ def _render_concept_rules_block(rules, concept_names, ontology, anchor=None) -> 
         ]
         txt = "\n".join(filter(None, lines))
         if txt:
-            indented = "\n".join("  " + line for line in txt.split("\n"))
-            parts.append(f"- `{name}`:\n{indented}")
-    if not parts:
-        return ""
-    return "Concept rules:\n" + "\n".join(parts)
-
-
-def _render_planner_rules_block(rules, edges, concept_names, ontology, anchor=None) -> str:
-    """Relationship + concept rules for the planner prompt ("" when none)."""
-    return "\n\n".join(filter(None, [
-        _render_relationship_rules_block(rules, edges),
-        _render_concept_rules_block(rules, concept_names, ontology, anchor),
-    ]))
+            out[name] = txt
+    return out
 from .validator import split_branching_paths, validate_overrides, validate_paths
 
 # Per-request caps on the planner's non-build_path actions. Enforced via
@@ -154,6 +154,21 @@ from .validator import split_branching_paths, validate_overrides, validate_paths
 #     stay bounded at _REANCHOR_CAP=1.
 _EXPAND_CAP = 2
 _REANCHOR_CAP = 1
+# Re-prompts per request after the planner names an action outside the
+# allowed set; the next one falls back to build_path.
+_DISALLOWED_REPROMPT_CAP = 1
+
+
+def _disallowed_action_error(requested: str, allowed: List[str]) -> str:
+    names = ", ".join(f"`{a}`" for a in allowed)
+    msg = f"Action `{requested}` is not allowed this round. Allowed actions: {names}."
+    if requested == "expand_to" and "build_path" in allowed:
+        msg += (
+            " Every concept you can use is already shown: a `###` block in"
+            " `## CONCEPTS` or the target of a visible `rels:` edge. Emit"
+            " `build_path` with those edges."
+        )
+    return msg
 
 
 def _allowed_actions(
@@ -294,7 +309,7 @@ def build_filtered_metadata(
         current_anchor = anchor
 
         # First subgraph + DDL render.
-        concepts, _predecessors, edges, compact_ddl, menu_entries = (
+        concepts, _predecessors, edges, compact_ddl, menu_entries, route_budget = (
             _build_subgraph_and_ddl(
                 question=question, anchor=current_anchor, ontology=ontology,
                 edge_index=edge_index, llm=llm, config=config,
@@ -314,7 +329,8 @@ def build_filtered_metadata(
         # build_path (terminal), a valid/invalid expand_to (consumes one
         # expand budget unit), or a reanchor (consumes one reanchor unit).
         # The +2 leaves room for a final build_path after caps exhaust.
-        max_action_iterations = _EXPAND_CAP + _REANCHOR_CAP + 2
+        max_action_iterations = _EXPAND_CAP + _REANCHOR_CAP + _DISALLOWED_REPROMPT_CAP + 2
+        disallowed_reprompts = 0
         step1 = None
         valid_paths: List[SelectedPath] = []
         # Fix 2 of action-loop hardening: when an invalid expand_to fires,
@@ -330,22 +346,29 @@ def build_filtered_metadata(
             step1, valid_paths = _step1_with_validation_retries(
                 llm=llm, question=question, anchor=current_anchor,
                 compact_ddl=compact_ddl, edge_index=edge_index, config=config,
-                graph_depth=graph_depth, stats=stats, warnings=warnings,
+                # Hop budget: the detail depth, or the longest route the
+                # planner was shown after an expand_to — never shorter.
+                graph_depth=max(graph_depth, route_budget), stats=stats, warnings=warnings,
                 note=note, allowed_actions=allowed,
                 initial_action_errors=pending_action_errors,
                 memory_context=memory_context,
-                rules_block=_render_planner_rules_block(
-                    rules, edges,
-                    [*concepts, *(e.concept for e in menu_entries)],
-                    ontology, anchor=current_anchor,
-                ),
             )
             # Consume any pending errors — they've been delivered to the LLM.
             pending_action_errors = None
             requested_action = getattr(step1, "action", "build_path") or "build_path"
-            # Defensive: an LLM that names an unallowed action falls back to
+            # An action outside the allowed set gets ONE structured re-prompt
+            # (like an invalid expand_to); a second one falls back to
             # build_path so the loop terminates rather than spinning.
             if requested_action not in allowed:
+                if disallowed_reprompts < _DISALLOWED_REPROMPT_CAP:
+                    disallowed_reprompts += 1
+                    warnings.append(
+                        f"action_outside_allowed: requested={requested_action!r}, "
+                        f"allowed={allowed}; re-prompting"
+                    )
+                    stats.setdefault("disallowed_action_history", []).append(requested_action)
+                    pending_action_errors = [_disallowed_action_error(requested_action, allowed)]
+                    continue
                 warnings.append(
                     f"action_outside_allowed: requested={requested_action!r}, "
                     f"allowed={allowed}; defaulting to build_path"
@@ -418,7 +441,7 @@ def build_filtered_metadata(
                 }
                 stats.setdefault("expand_source_breakdown", []).append(round_breakdown)
                 expand_targets.update(promote_names)
-                concepts, _predecessors, edges, compact_ddl, menu_entries = (
+                concepts, _predecessors, edges, compact_ddl, menu_entries, route_budget = (
                     _build_subgraph_and_ddl(
                         question=question, anchor=current_anchor,
                         ontology=ontology, edge_index=edge_index, llm=llm,
@@ -450,7 +473,7 @@ def build_filtered_metadata(
                 expand_count = 0
                 expand_targets = set()
                 current_anchor = target
-                concepts, _predecessors, edges, compact_ddl, menu_entries = (
+                concepts, _predecessors, edges, compact_ddl, menu_entries, route_budget = (
                     _build_subgraph_and_ddl(
                         question=question, anchor=current_anchor,
                         ontology=ontology, edge_index=edge_index, llm=llm,
@@ -479,6 +502,14 @@ def build_filtered_metadata(
         accepted_overrides = validate_overrides(raw_overrides, edge_index)
         stats["transitivity_overrides_emitted"] = len(raw_overrides)
         stats["transitivity_overrides_accepted"] = len(accepted_overrides)
+
+        # The planner's chosen properties raise their technical-context priority
+        # downstream — but only when it saw the props (cascade stage <= 3);
+        # from a stage-4 prompt they are guesses.
+        stats["planner_selected_properties"] = (
+            list(getattr(step1, "selected_properties", None) or [])
+            if stats.get("stage_0_ddl_stage", 4) <= 3 else []
+        )
 
         effective_anchor = current_anchor if current_anchor != anchor else None
 
@@ -516,12 +547,25 @@ def build_filtered_metadata(
         selected_concepts = list(getattr(step1, "selected_concepts", None) or [])
         if selected_concepts:
             try:
-                rescue_paths = _bfs_paths_for_concepts(
-                    anchor=current_anchor,
-                    selected_concepts=selected_concepts,
-                    edge_index=edge_index,
-                    graph_depth=graph_depth or 1,
-                )
+                if route_budget > graph_depth:
+                    # After expand_to the budget can reach max_graph_depth;
+                    # a blind DFS that deep wanders dead branches and rarely
+                    # finishes, so rescue with the ranked routes instead.
+                    rescue_paths = _ranked_rescue_paths(
+                        anchor=current_anchor,
+                        selected_concepts=selected_concepts,
+                        subgraph_concepts=list(_predecessors),
+                        edge_index=edge_index,
+                        max_len=route_budget,
+                        question=question,
+                    )
+                else:
+                    rescue_paths = _bfs_paths_for_concepts(
+                        anchor=current_anchor,
+                        selected_concepts=selected_concepts,
+                        edge_index=edge_index,
+                        graph_depth=graph_depth or 1,
+                    )
                 if rescue_paths:
                     stats["resolved_by"] = "bfs_selected_concepts"
                     stats["rescue_path_count"] = len(rescue_paths)
@@ -652,7 +696,10 @@ def _build_subgraph_and_ddl(
 ):
     """Step 0 — BFS to max_graph_depth + two-band split + DDL serialization.
 
-    Returns ``(detail_concepts, predecessors, edges, compact_ddl, menu_entries)``.
+    Returns ``(shown_concepts, predecessors, edges, compact_ddl, menu_entries,
+    route_budget)``; ``shown_concepts`` is the detail band plus the MINIMAL
+    blocks expand_to opened; ``route_budget`` is 0 unless expand_to revealed routes
+    (see ``_expand_routes``).
 
     Two sources contribute to the menu band:
       - ``"depth_band"`` — concepts at ``graph_depth < hop ≤ max_graph_depth``
@@ -746,14 +793,23 @@ def _build_subgraph_and_ddl(
     # invalid-target re-prompt has already been handled by the action
     # loop's three-way validator).
     expand_minimal: Set[str] = set()
+    route_lines: List[str] = []
+    route_budget = 0
     if expand_targets:
         visible_menu_names = {e.concept for e in menu_entries}
-        valid_targets = {t for t in expand_targets if t in visible_menu_names}
+        valid_targets = sorted(t for t in expand_targets if t in visible_menu_names)
         if valid_targets:
-            expand_minimal = _compute_expand_minimal_concepts(
-                expand_targets=valid_targets,
+            expand_minimal, route_lines, route_budget = _expand_routes(
+                anchor=anchor,
+                targets=valid_targets,
+                subgraph_concepts=concepts,
                 detail_set=set(detail_concepts),
                 predecessors=predecessors,
+                edge_index=edge_index,
+                max_len=config.max_graph_depth,
+                question=question,
+                stats=stats,
+                warnings=warnings,
             )
             stats["promoted_via_expand_to"] = (
                 stats.get("promoted_via_expand_to", 0) + len(valid_targets)
@@ -771,10 +827,23 @@ def _build_subgraph_and_ddl(
     # minimal blocks (description + full outgoing rels), menu band gets
     # names-only.
     menu_names = [e.concept for e in menu_entries]
+    minimal_names = sorted(expand_minimal)
+    # KB rules sit next to what they describe: a concept's on its block or
+    # nearby entry, a relationship's on the rels: line that uses it. One lookup
+    # over every visible name, so a sub-type's rules attach to one ancestor.
     compact_ddl, ddl_stage = serialize_compact_ddl(
         detail_concepts, edges, ontology, predecessors, config,
         menu_concepts=menu_names,
-        expand_minimal_concepts=sorted(expand_minimal),
+        expand_minimal_concepts=minimal_names,
+        concept_rules=_concept_rule_texts(
+            rules, [*detail_concepts, *minimal_names, *menu_names], ontology, anchor,
+        ),
+        relationship_rules=_relationship_rule_texts(rules, edges),
+        question_matches=question_matches(
+            question, ontology,
+            described=[*detail_concepts, *minimal_names], names_only=menu_names,
+        ),
+        route_lines=route_lines,
     )
     stats["stage_0_ddl_stage"] = ddl_stage
     stats["max_graph_depth_band_count"] = sum(
@@ -783,7 +852,112 @@ def _build_subgraph_and_ddl(
     stats["menu_prefilter_overflow_count"] = sum(
         1 for e in menu_entries if e.source == "prefilter_overflow"
     )
-    return detail_concepts, predecessors, edges, compact_ddl, menu_entries
+    # MINIMAL blocks are headed concepts too: the action loop's reanchor and
+    # expand_to checks must treat them as visible, not as unknown names.
+    shown_concepts = [*detail_concepts, *(c for c in minimal_names if c not in detail_concepts)]
+    return shown_concepts, predecessors, edges, compact_ddl, menu_entries, route_budget
+
+
+def _expand_routes(
+    *,
+    anchor: str,
+    targets: List[str],
+    subgraph_concepts: List[str],
+    detail_set: Set[str],
+    predecessors: Dict[str, Optional[str]],
+    edge_index: EdgeIndex,
+    max_len: int,
+    question: str,
+    stats: Dict[str, Any],
+    warnings: List[str],
+) -> tuple[Set[str], List[str], int]:
+    """Ranked routes for the expanded ``targets``.
+
+    Shows up to ``ROUTES_PER_TARGET`` routes from the anchor to each target and,
+    when two or more targets are expanded, up to ``ROUTES_PER_PAIR`` between
+    each pair — the short link between two far targets that separate anchor
+    routes would miss. The best route's concepts get MINIMAL blocks.
+
+    Returns ``(minimal_concepts, route_lines, route_budget)``. ``route_budget``
+    is the longest anchor route shown plus the longest pair route shown: the
+    validator's hop budget, so a route the planner was shown is never rejected
+    for its length.
+    """
+    adjacency = build_adjacency(subgraph_concepts, edge_index)
+    hit = question_matcher(question)
+    minimal: Set[str] = set()
+    body: List[str] = []
+
+    def _search(src: str, dst: str, limit: int):
+        routes, capped = find_routes(
+            src, dst, adjacency, max_len=max_len, limit=limit, question_hit=hit,
+        )
+        stats.setdefault("expand_route_searches", []).append(
+            {"from": src, "to": dst, "shown": len(routes), "capped": capped}
+        )
+        if capped:
+            warnings.append(
+                f"route_search_capped: {src} -> {dst} stopped early; "
+                f"showing {len(routes)} route(s)"
+            )
+        return routes
+
+    longest_to_target = 0
+    for target in targets:
+        routes = _search(anchor, target, ROUTES_PER_TARGET)
+        if not routes:
+            # No route within the caps: fall back to the BFS chain.
+            chain = _compute_expand_minimal_concepts(
+                expand_targets={target}, detail_set=detail_set,
+                predecessors=predecessors,
+            )
+            minimal |= chain
+            longest_to_target = max(longest_to_target, _chain_length(target, predecessors))
+            continue
+        minimal.update(
+            c for c in route_concepts(routes[0]) if c not in detail_set and c != anchor
+        )
+        body.append(f"to {target}:")
+        body.extend("  " + format_route(f"R{i}", r) for i, r in enumerate(routes, 1))
+        longest_to_target = max(longest_to_target, max(len(r) for r in routes))
+
+    pairs = list(combinations(targets, 2))
+    if len(pairs) > PAIR_CAP:
+        stats["route_pairs_skipped"] = len(pairs) - PAIR_CAP
+        warnings.append(
+            f"route_pairs_capped: searched {PAIR_CAP} of {len(pairs)} target pairs"
+        )
+        pairs = pairs[:PAIR_CAP]
+    longest_between = 0
+    for a, b in pairs:
+        routes = _search(a, b, ROUTES_PER_PAIR) or _search(b, a, ROUTES_PER_PAIR)
+        if not routes:
+            continue
+        src, dst = routes[0][0].from_concept, routes[0][-1].to_concept
+        body.append(f"between {src} and {dst}:")
+        body.extend("  " + format_route(f"R{i}", r) for i, r in enumerate(routes, 1))
+        longest_between = max(longest_between, max(len(r) for r in routes))
+
+    lines = ["## ROUTES", *_ROUTES_HEADER, *body] if body else []
+    return minimal, lines, longest_to_target + longest_between
+
+
+_ROUTES_HEADER = (
+    "Revealed by expand_to. Ranked best first: fewest steps, then names matching "
+    "the question, then fewest to-many (1:N, N:M) steps. Every step is a usable "
+    "edge; pick the route whose relationships fit the question. MINIMAL blocks "
+    "show the concepts of each R1; any other route is as usable, even where its "
+    "concepts appear only in the REACHABLE list.",
+)
+
+
+def _chain_length(target: str, predecessors: Dict[str, Optional[str]]) -> int:
+    """Steps from the anchor to ``target`` along the BFS predecessor chain."""
+    steps, current = 0, target
+    while predecessors.get(current) is not None and steps <= len(predecessors):
+        current = predecessors[current]
+        steps += 1
+    return steps
 
 
 def _compute_expand_minimal_concepts(
@@ -1008,6 +1182,31 @@ def _bfs_paths_for_concepts(
         edge_index=edge_index,
         length_cap=graph_depth,
     )
+
+
+def _ranked_rescue_paths(
+    *,
+    anchor: str,
+    selected_concepts: List[str],
+    subgraph_concepts: List[str],
+    edge_index: EdgeIndex,
+    max_len: int,
+    question: str,
+) -> List[SelectedPath]:
+    """Rescue paths after expand_to: the top ranked routes from the anchor to
+    each selected concept — the same routes ``## ROUTES`` showed."""
+    adjacency = build_adjacency(subgraph_concepts, edge_index)
+    hit = question_matcher(question)
+    out: List[SelectedPath] = []
+    for target in dict.fromkeys(selected_concepts):
+        if target == anchor:
+            continue
+        routes, _ = find_routes(
+            anchor, target, adjacency, max_len=max_len,
+            limit=ROUTES_PER_TARGET, question_hit=hit,
+        )
+        out.extend(_to_selected_path(list(r), len(out) + i) for i, r in enumerate(routes))
+    return out
 
 
 def _edge_to_singleton_path(edge: EdgeMeta, idx: int) -> SelectedPath:

@@ -48,6 +48,7 @@ class TimbrSqlAgent(Runnable):
         debug: Optional[bool] = False,
         enable_trace: Optional[bool] = config.enable_trace,
         enable_history: Optional[bool] = config.enable_history,
+        enable_sql_history: Optional[bool] = config.enable_sql_history,
         save_results: Optional[bool] = config.history_save_results,
         conversation_id: Optional[str] = None,
         enable_memory: Optional[bool] = config.enable_memory,
@@ -58,6 +59,9 @@ class TimbrSqlAgent(Runnable):
         technical_context_properties: Optional[Union[list[str], str]] = None,
         metadata_context_mode: Optional[str] = config.metadata_context_mode,
         metadata_context_max_tokens: Optional[int] = config.metadata_context_max_tokens,
+        answer_max_rows: Optional[int] = None,
+        answer_max_chars: Optional[int] = None,
+        answer_mode: Optional[str] = None,
     ):
         """
         :param llm: An LLM instance or a function that takes a prompt string and returns the LLM's response (optional, will use LlmWrapper with env variables if not provided)
@@ -77,6 +81,9 @@ class TimbrSqlAgent(Runnable):
         :retry_if_no_results: Whether to infer the result value from the SQL query. If the query won't return any rows, it will try to re-generate the SQL query then re-run it.
         :param no_results_max_retries: Number of retry attempts to infer the result value from the SQL query
         :param generate_answer: Whether to generate a natural language answer from the query results (default is False, which means the agent will return the SQL and rows only).
+        :param answer_max_rows: Rows of the query result the answer LLM reads (default ANSWER_PROMPT_MAX_ROWS). The caller still gets every row.
+        :param answer_max_chars: Character budget for the query result in the answer prompt (default ANSWER_PROMPT_MAX_CHARS).
+        :param answer_mode: 'full' (default, env TIMBR_ANSWER_MODE) or 'compact' (at most 3 sentences, no reprinting of the result table).
         :param note: Optional additional note to extend our llm prompt
         :param db_is_case_sensitive: Whether the database is case sensitive (default is False).
         :param graph_depth: Maximum number of relationship hops to traverse from the source concept during schema exploration (default is 1).
@@ -90,6 +97,7 @@ class TimbrSqlAgent(Runnable):
         :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
         :param enable_trace: Whether to enable detailed trace logging for the agent's operations (default is False).
         :param enable_history: Whether to enable query history tracking (default is False).
+        :param enable_sql_history: Whether to write a conversation-history row when generate_answer is False (default is False, env TIMBR_ENABLE_SQL_HISTORY).
         :param save_results: Whether to save query results in history (default is False).
         :param conversation_id: Optional conversation ID to associate with all interactions of this agent instance (useful for tracking and logging in multi-turn conversations).
         ## Example
@@ -167,6 +175,9 @@ class TimbrSqlAgent(Runnable):
                 technical_context_properties=technical_context_properties,
                 metadata_context_mode=metadata_context_mode,
                 metadata_context_max_tokens=to_integer(metadata_context_max_tokens),
+                answer_max_rows=answer_max_rows,
+                answer_max_chars=answer_max_chars,
+                answer_mode=answer_mode,
             )
         else:
             self._chain = ExecuteTimbrQueryChain(
@@ -199,6 +210,8 @@ class TimbrSqlAgent(Runnable):
                 reasoning_steps=to_integer(reasoning_steps) if reasoning_steps is not None else None,
                 debug=to_boolean(debug),
                 enable_trace=to_boolean(enable_trace),
+                # Only the no-answer path: with an answer, GenerateAnswerChain writes the history row.
+                enable_sql_history=to_boolean(enable_sql_history),
                 conversation_id=conversation_id,
                 enable_memory=self._enable_memory,
                 memory_window_size=self._memory_window_size,
@@ -218,6 +231,7 @@ class TimbrSqlAgent(Runnable):
             "error", "reasoning_status", "usage_metadata",
             "identify_concept_reason", "generate_sql_reason",
             "conversation_id", "query_id", "chain_context",
+            "is_truncated", "row_limit",
         ]
 
     def _get_empty_input_response(self, conversation_id: Optional[str] = None) -> dict:
@@ -285,15 +299,16 @@ class TimbrSqlAgent(Runnable):
 
         return _log_ctx, _delegated_ctx
 
-    def _close_log_on_error(self, error, log_ctx, delegated_ctx) -> None:
+    def _close_log_on_error(self, error, log_ctx, delegated_ctx, result: Optional[dict] = None) -> None:
         """Post the failure when the run ended with an error and no chain posted the
         history row — otherwise the execution stays in 'running' forever."""
         if not error or log_ctx is None:
             return
         try:
-            from ..utils.chain_logger import log_agent_failure
+            from ..utils.chain_logger import log_agent_failure, usage_from_result
             # The delegated context carries the step/concept the chains reached.
-            log_agent_failure(delegated_ctx or log_ctx, str(error), llm=self._chain._llm)
+            log_agent_failure(delegated_ctx or log_ctx, str(error), llm=self._chain._llm,
+                              usage_metadata=usage_from_result(result))
         except Exception:
             pass
 
@@ -322,6 +337,8 @@ class TimbrSqlAgent(Runnable):
             "generate_sql_reason": result.get("generate_sql_reason"),
             "conversation_id": conversation_id,
             "chain_context": result.get("chain_context"),
+            "is_truncated": result.get("is_truncated"),
+            "row_limit": result.get("row_limit"),
             "query_id": log_ctx.query_id if log_ctx and log_ctx.query_id else result.get("query_id", None),
         })
 
@@ -330,12 +347,16 @@ class TimbrSqlAgent(Runnable):
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Run the agent and return results."""
-        if _LANGSMITH_AVAILABLE:
-            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
-                result = self._invoke_impl(input)
-                rt.end(outputs=result)
-                return result
-        return self._invoke_impl(input)
+        from ..kbclient import track_rules_used
+
+        # Spans the failure row the agent itself may write, not only the chain's run.
+        with track_rules_used():
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                    result = self._invoke_impl(input)
+                    rt.end(outputs=result)
+                    return result
+            return self._invoke_impl(input)
 
     def _invoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input
@@ -359,7 +380,7 @@ class TimbrSqlAgent(Runnable):
                 _log_ctx.is_follow_up = True
                 _log_ctx.parent_query_id = _mem.parent_message_id
 
-            self._close_log_on_error(result.get("error"), _log_ctx, _delegated_ctx)
+            self._close_log_on_error(result.get("error"), _log_ctx, _delegated_ctx, result)
             return self._build_result(result, _conversation_id, _log_ctx, _delegated_ctx)
         except Exception as e:
             self._close_log_on_error(e, _log_ctx, _delegated_ctx)
@@ -369,12 +390,15 @@ class TimbrSqlAgent(Runnable):
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Async version of invoke."""
-        if _LANGSMITH_AVAILABLE:
-            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
-                result = await self._ainvoke_impl(input)
-                rt.end(outputs=result)
-                return result
-        return await self._ainvoke_impl(input)
+        from ..kbclient import track_rules_used
+
+        with track_rules_used():
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                    result = await self._ainvoke_impl(input)
+                    rt.end(outputs=result)
+                    return result
+            return await self._ainvoke_impl(input)
 
     async def _ainvoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input
@@ -402,7 +426,7 @@ class TimbrSqlAgent(Runnable):
                 _log_ctx.is_follow_up = True
                 _log_ctx.parent_query_id = _mem.parent_message_id
 
-            self._close_log_on_error(result.get("error"), _log_ctx, _delegated_ctx)
+            self._close_log_on_error(result.get("error"), _log_ctx, _delegated_ctx, result)
             return self._build_result(result, _conversation_id, _log_ctx, _delegated_ctx)
         except Exception as e:
             self._close_log_on_error(e, _log_ctx, _delegated_ctx)
@@ -441,6 +465,7 @@ def create_timbr_sql_agent(
     debug: Optional[bool] = False,
     enable_trace: Optional[bool] = config.enable_trace,
     enable_history: Optional[bool] = config.enable_history,
+    enable_sql_history: Optional[bool] = config.enable_sql_history,
     save_results: Optional[bool] = config.history_save_results,
     conversation_id: Optional[str] = None,
     enable_memory: Optional[bool] = config.enable_memory,
@@ -451,6 +476,9 @@ def create_timbr_sql_agent(
     technical_context_properties: Optional[Union[list[str], str]] = None,
     metadata_context_mode: Optional[str] = config.metadata_context_mode,
     metadata_context_max_tokens: Optional[int] = config.metadata_context_max_tokens,
+    answer_max_rows: Optional[int] = None,
+    answer_max_chars: Optional[int] = None,
+    answer_mode: Optional[str] = None,
 ) -> TimbrSqlAgent:
     """
     Create and configure a Timbr agent with its executor.
@@ -472,6 +500,9 @@ def create_timbr_sql_agent(
     :retry_if_no_results: Whether to infer the result value from the SQL query. If the query won't return any rows, it will try to re-generate the SQL query then re-run it.
     :param no_results_max_retries: Number of retry attempts to infer the result value from the SQL query
     :param generate_answer: Whether to generate an LLM answer based on the SQL results (default is False, which means the agent will return the SQL and rows only).
+    :param answer_max_rows: Rows of the query result the answer LLM reads (default ANSWER_PROMPT_MAX_ROWS). The caller still gets every row.
+    :param answer_max_chars: Character budget for the query result in the answer prompt (default ANSWER_PROMPT_MAX_CHARS).
+    :param answer_mode: 'full' (default, env TIMBR_ANSWER_MODE) or 'compact' (at most 3 sentences, no reprinting of the result table).
     :param note: Optional additional note to extend our llm prompt
     :param db_is_case_sensitive: Whether the database is case sensitive (default is False).
     :param graph_depth: Maximum number of relationship hops to traverse from the source concept during schema exploration (default is 1).
@@ -485,6 +516,7 @@ def create_timbr_sql_agent(
     :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
     :param enable_trace: Whether to enable detailed trace logging for the agent's operations (default is False).
     :param enable_history: Whether to enable query history tracking (default is False).
+    :param enable_sql_history: Whether to write a conversation-history row when generate_answer is False (default is False, env TIMBR_ENABLE_SQL_HISTORY).
     :param save_results: Whether to save query results in history (default is False).
     :param conversation_id: Optional conversation ID to associate with all interactions of this agent instance (useful for tracking and logging in multi-turn conversations).
 
@@ -560,6 +592,7 @@ def create_timbr_sql_agent(
         debug=debug,
         enable_trace=enable_trace,
         enable_history=enable_history,
+        enable_sql_history=enable_sql_history,
         save_results=save_results,
         conversation_id=conversation_id,
         enable_memory=enable_memory,
@@ -570,6 +603,9 @@ def create_timbr_sql_agent(
         technical_context_properties=technical_context_properties,
         metadata_context_mode=metadata_context_mode,
         metadata_context_max_tokens=metadata_context_max_tokens,
+        answer_max_rows=answer_max_rows,
+        answer_max_chars=answer_max_chars,
+        answer_mode=answer_mode,
     )
 
     return timbr_agent

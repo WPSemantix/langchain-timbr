@@ -28,6 +28,13 @@ def _init_chain_context(ctx: Optional[dict]) -> dict:
     return ctx
 
 
+def _track_rules_used():
+    # Imported here: kbclient imports from utils, so a module-level import would be circular.
+    from ..kbclient import track_rules_used
+
+    return track_rules_used()
+
+
 class Chain(Runnable):
     """
     Compatibility base class that mimics the legacy langchain.chains.base.Chain
@@ -112,15 +119,17 @@ class Chain(Runnable):
         if owns_scope:
             _question_scope.active = False
 
-    def _close_owned_log_on_error(self, error) -> None:
+    def _close_owned_log_on_error(self, error, result: Optional[dict] = None) -> None:
         """Post the failure for a running-log row this chain opened and never closed."""
         ctx = getattr(self, "_owned_log_ctx", None)
         if not error or ctx is None:
             return
         try:
-            from .chain_logger import log_agent_failure
+            from .chain_logger import log_agent_failure, usage_from_result
 
-            log_agent_failure(ctx, str(error), llm=getattr(self, "_llm", None))
+            # The tokens spent before the failure belong in the history row too.
+            log_agent_failure(ctx, str(error), llm=getattr(self, "_llm", None),
+                              usage_metadata=usage_from_result(result))
         except Exception:
             pass
 
@@ -133,7 +142,7 @@ class Chain(Runnable):
         except Exception as exc:
             self._close_owned_log_on_error(exc)
             raise
-        self._close_owned_log_on_error(result.get("error"))
+        self._close_owned_log_on_error(result.get("error"), result)
         result["chain_context"] = self._received_chain_context
         return result
 
@@ -142,12 +151,14 @@ class Chain(Runnable):
         self._received_chain_context = _init_chain_context(input.get("chain_context"))
         owns_scope = self._enter_question_scope()
         try:
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                    result = self._call_with_log_closure(input)
-                    rt.end(outputs=result)
-                    return result
-            return self._call_with_log_closure(input)
+            # Records which KB rules the question used, for its history row.
+            with _track_rules_used():
+                if _LANGSMITH_AVAILABLE:
+                    with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
+                        result = self._call_with_log_closure(input)
+                        rt.end(outputs=result)
+                        return result
+                return self._call_with_log_closure(input)
         finally:
             self._exit_question_scope(owns_scope)
 
@@ -156,11 +167,12 @@ class Chain(Runnable):
         self._received_chain_context = _init_chain_context(input.get("chain_context"))
         owns_scope = self._enter_question_scope()
         try:
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                    result = self._call_with_log_closure(input)
-                    rt.end(outputs=result)
-                    return result
-            return self._call_with_log_closure(input)
+            with _track_rules_used():
+                if _LANGSMITH_AVAILABLE:
+                    with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
+                        result = self._call_with_log_closure(input)
+                        rt.end(outputs=result)
+                        return result
+                return self._call_with_log_closure(input)
         finally:
             self._exit_question_scope(owns_scope)

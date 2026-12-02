@@ -53,10 +53,10 @@ class TestDeriveCardinality:
         result = derive_cardinality(rel, source_pks={"id"}, target_pks={"id"})
         assert result == "1:1"
 
-    def test_empty_join_keys_default_to_1_to_n(self):
+    def test_empty_join_keys_are_unknown(self):
         rel = _rel()
         result = derive_cardinality(rel, source_pks={"id"}, target_pks={"id"})
-        assert result == "1:N"
+        assert result == "unknown"
 
     def test_empty_target_keys_against_empty_target_pks_default(self):
         # Both empty must not "match" — default applies.

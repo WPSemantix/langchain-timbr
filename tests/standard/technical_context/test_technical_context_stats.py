@@ -148,6 +148,80 @@ class TestBuildTechnicalContext:
         assert result.is_empty
         assert "error" in result.metadata
 
+    @patch("langchain_timbr.technical_context.trim_to_budget")
+    @patch("langchain_timbr.technical_context.load_column_statistics")
+    def test_planner_chosen_columns_rank_like_matched_ones(self, mock_load_stats, mock_trim):
+        """priority_columns ranks a column as matched for trimming (band 1 on the
+        anchor instead of 2), and protects it when it is a categorical enum."""
+        mock_load_stats.return_value = {
+            "region": _make_column_stats(distinct_count=40, top_k_values=["North", "South"]),
+            "channel": _make_column_stats(distinct_count=40, top_k_values=["Web", "Store"]),
+        }
+        mock_trim.side_effect = lambda payloads, refs, matched, config: payloads
+
+        build_technical_context(
+            question="how many orders",
+            columns=[{"name": "region", "type": "varchar"}, {"name": "channel", "type": "varchar"}],
+            schema="dtimbr", concept="orders", conn_params={"ontology": "test"},
+            priority_columns={"channel"},
+        )
+
+        _, refs, matched, _ = mock_trim.call_args.args
+        assert refs["channel"].priority_band == 1
+        assert refs["region"].priority_band == 2
+        assert "channel" in matched
+        assert "region" not in matched
+
+    @patch("langchain_timbr.technical_context.trim_to_budget")
+    @patch("langchain_timbr.technical_context.load_column_statistics")
+    def test_planner_chosen_non_categorical_column_stays_trimmable(self, mock_load_stats, mock_trim):
+        """A planner pick above the categorical-enum limit (IDs, free text) is not
+        protected, so it cannot blow the budget."""
+        mock_load_stats.return_value = {
+            "order_code": _make_column_stats(
+                distinct_count=800, non_null_count=100000,
+                top_k_values=[f"ORD{i}" for i in range(200)],
+            ),
+        }
+        mock_trim.side_effect = lambda payloads, refs, matched, config: payloads
+
+        build_technical_context(
+            question="how many orders",
+            columns=[{"name": "order_code", "type": "varchar"}],
+            schema="dtimbr", concept="orders", conn_params={"ontology": "test"},
+            priority_columns={"order_code"},
+        )
+
+        _, refs, matched, _ = mock_trim.call_args.args
+        assert refs["order_code"].priority_band == 1
+        assert "order_code" not in matched
+
+    @patch("langchain_timbr.technical_context.load_column_statistics")
+    def test_planner_chosen_categorical_keeps_all_values_under_budget(self, mock_load_stats):
+        """The q14 case: a planner-picked 77-value categorical column is not cut to
+        the shared cap, so a value the question names loosely ('Chai') still shows."""
+        names = [f"Product {i:02d}" for i in range(76)] + ["Chai"]
+        mock_load_stats.return_value = {
+            "product_name": _make_column_stats(distinct_count=77, top_k_values=names),
+            "category": _make_column_stats(distinct_count=77, top_k_values=[f"Cat {i:02d}" for i in range(77)]),
+        }
+        config = TechnicalContextConfig(max_tokens=300)
+        cols = [{"name": "product_name", "type": "varchar"}, {"name": "category", "type": "varchar"}]
+
+        without = build_technical_context(
+            question="revenue of tea products", columns=cols, schema="dtimbr",
+            concept="orders", conn_params={"ontology": "test"}, config=config,
+        )
+        assert "'Chai'" not in without.column_annotations["product_name"]
+
+        with_pick = build_technical_context(
+            question="revenue of tea products", columns=cols, schema="dtimbr",
+            concept="orders", conn_params={"ontology": "test"}, config=config,
+            priority_columns={"product_name"},
+        )
+        assert "'Chai'" in with_pick.column_annotations["product_name"]
+        assert "'Cat 76'" not in with_pick.column_annotations["category"]
+
     @patch("langchain_timbr.technical_context.load_column_statistics")
     def test_multiple_columns(self, mock_load_stats):
         """Multiple columns with different types should be handled."""

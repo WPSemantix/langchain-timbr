@@ -414,6 +414,8 @@ class GenerateTimbrSqlChain(Chain):
         error = generate_res.get("error")
         reasoning_status = generate_res.get("reasoning_status")
         usage_metadata = generate_res.get("usage_metadata") or {}
+        if _log_ctx:
+            _log_ctx.retry_count += generate_res.get("validation_retry_count") or 0
 
         _duration_ms = int((_now() - _chain_start).total_seconds() * 1000)
         _chain_ctx = self._received_chain_context

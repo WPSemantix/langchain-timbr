@@ -221,7 +221,10 @@ class TestCardinalityOf:
                 "description": "Customer's orders",
             },
         ]
-        client = FakeClient(relationships=rels)
+        client = FakeClient(relationships=rels, inheritance_rows=[
+            {"concept": "customer", "inheritance": "", "primary_keys": "id"},
+            {"concept": "order", "inheritance": "", "primary_keys": "id"},
+        ])
         ontology = _ontology(client)
         # We made join_keys: source=("id",) target=("customer_id",)
         # source PKs={id}, target PKs={id}

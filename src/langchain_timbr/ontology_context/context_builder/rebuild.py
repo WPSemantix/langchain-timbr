@@ -19,9 +19,9 @@ Anchor-rooted prefix invariant:
   at the anchor. After normalization every path begins at the anchor and the
   walk emits anchor-rooted prefixes by construction.
 
-The Step 1 LLM's selected_properties / selected_measures are advisory only —
-they don't filter here. We always emit ALL direct properties + measures of
-each path concept.
+The Step 1 LLM's selected_properties / selected_measures don't filter here. We
+always emit ALL direct properties + measures of each path concept.
+(selected_properties only raises those columns' technical-context priority.)
 """
 
 from __future__ import annotations
@@ -173,9 +173,11 @@ def build_relationships_from_paths(
             continue
 
         prefix_parts: List[str] = []
+        chain: List[Tuple[str, str, str]] = []
         current_from = segments[0].from_concept
         for seg in segments:
             target = seg.to_concept
+            chain.append((current_from, seg.relationship_name, target))
             transitivity = _lookup_transitivity(
                 ontology, current_from, seg.relationship_name,
             )
@@ -211,9 +213,7 @@ def build_relationships_from_paths(
                     _lookup_relationship_description(
                         ontology, current_from, seg.relationship_name,
                     ),
-                    _safe_cardinality_of(
-                        ontology, current_from, seg.relationship_name,
-                    ),
+                    path_cardinality_text(ontology, list(chain), prefix_str),
                 )
 
             # The relationship's own properties (many-to-many additional
@@ -369,6 +369,51 @@ def _safe_cardinality_of(ontology, from_concept: str, rel_name: str) -> Optional
         return ontology.cardinality_of(from_concept, rel_name)
     except Exception:
         return None
+
+
+_TO_MANY = ("1:N", "N:M", "unknown")
+
+
+def path_cardinality_text(
+    ontology, chain: List[Tuple[str, str, str]], prefix: str,
+) -> Optional[str]:
+    """Cardinality text for one relationship-path block.
+
+    ``chain`` is the path's hops as ``(from_concept, rel_name, target)``;
+    ``prefix`` is the block's column prefix (``rel1[t1].rel2[t2]``).
+
+    Flag off (``TIMBR_FANOUT_TAGS``): the last hop's cardinality, as before.
+    Flag on, appended only where it matters:
+      - ``fan-out via rel (1:N)`` for EARLIER hops that are 1:N / N:M /
+        unknown (the last hop's own cardinality is already shown);
+      - ``key: `prefix.pk``` when the path is fan-out anywhere, so
+        COUNT(DISTINCT <key>) needs no guess.
+    """
+    from ... import config
+
+    if not chain:
+        return None
+    last_from, last_rel, last_target = chain[-1]
+    card = _safe_cardinality_of(ontology, last_from, last_rel)
+    if not config.fanout_tags:
+        return card
+    card = card or "unknown"
+    earlier = []
+    for from_concept, rel_name, _target in chain[:-1]:
+        hop_card = _safe_cardinality_of(ontology, from_concept, rel_name) or "unknown"
+        if hop_card in _TO_MANY:
+            earlier.append(f"{rel_name} ({hop_card})")
+    parts = [card]
+    if earlier:
+        parts.append("fan-out via " + ", ".join(earlier))
+    if earlier or card in _TO_MANY:
+        try:
+            pks = sorted(ontology.pks_of(last_target))
+        except Exception:
+            pks = []
+        if pks:
+            parts.append("key: " + ", ".join(f"`{prefix}.{pk}`" for pk in pks))
+    return "; ".join(parts)
 
 
 def compose_rel_description_with_cardinality(

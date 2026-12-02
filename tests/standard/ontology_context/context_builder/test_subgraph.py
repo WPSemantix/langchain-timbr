@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from langchain_timbr.ontology_context.context_builder.edge_index import EdgeIndex
 from langchain_timbr.ontology_context.ontology.graph import Ontology
 from langchain_timbr.ontology_context.context_builder.metadata_config import MetadataContextConfig
+from langchain_timbr.ontology_context.context_builder.metadata_types import EdgeMeta
 from langchain_timbr.ontology_context.context_builder.subgraph import (
     estimate_subgraph_edge_count,
     retrieve_subgraph,
+    question_matches,
     serialize_compact_ddl,
     should_skip_static_build,
 )
@@ -446,10 +450,7 @@ class TestSerializeCompactDDL:
         # But the ~ prefix is NOT shown.
         assert "~of_customer" not in ddl
 
-    def test_subconcepts_emitted_when_include_logic_concepts_enabled(self):
-        """With include_logic_concepts=True, each concept block lists its
-        sub-concepts under a `subconcepts:` line."""
-        # Two concepts where europe_order inherits from order.
+    def _order_with_subtype(self):
         client = FakeClient(
             {
                 "order": [_row("id")],
@@ -460,34 +461,160 @@ class TestSerializeCompactDDL:
                 {"concept": "order", "inheritance": "thing"},
             ],
         )
-        ontology = Ontology(client)
-        edge_index = EdgeIndex(ontology)
-        # Force a 2-concept subgraph by feeding both in.
-        concepts = ["order", "europe_order"]
-        preds = {"order": None, "europe_order": "order"}
-        edges = []  # no edges needed
-        cfg = MetadataContextConfig(include_logic_concepts=True)
-        ddl, _ = serialize_compact_ddl(concepts, edges, ontology, preds, cfg)
-        assert "subconcepts: europe_order" in ddl
+        return Ontology(client)
 
-    def test_subconcepts_NOT_emitted_when_flag_off(self):
-        """include_logic_concepts=False → no subconcepts: line."""
+    @pytest.mark.parametrize("include_logic_concepts", [True, False])
+    def test_sub_types_are_listed_whatever_include_logic_concepts_says(self, include_logic_concepts):
+        """A question term can name a sub-type, so the planner always sees them."""
+        ontology = self._order_with_subtype()
+        cfg = MetadataContextConfig(include_logic_concepts=include_logic_concepts)
+        ddl, _ = serialize_compact_ddl(["order"], [], ontology, {"order": None}, cfg)
+        assert "sub-types: europe_order" in ddl
+        assert "subconcepts:" not in ddl
+
+    def test_sub_types_line_names_no_flag_column(self):
+        """The `_type_of_*` flag belongs to SQL generation; shown to the planner it
+        was used as a relationship name."""
+        ontology = self._order_with_subtype()
+        ddl, _ = serialize_compact_ddl(["order"], [], ontology, {"order": None}, MetadataContextConfig())
+        assert "_type_of_" not in ddl
+
+    def _customer_order_ontology(self):
         client = FakeClient(
             {
+                "customer": [_row("id")],
                 "order": [_row("id")],
                 "europe_order": [_row("id")],
+                "invoice": [_row("id")],
             },
             inheritance_rows=[
                 {"concept": "europe_order", "inheritance": "order,thing"},
+                {"concept": "order", "inheritance": "thing"},
             ],
         )
+        return Ontology(client)
+
+    def test_nearby_entries_list_their_sub_types_and_rules(self):
+        ddl, _ = serialize_compact_ddl(
+            ["customer"], [], self._customer_order_ontology(), {"customer": None},
+            MetadataContextConfig(), menu_concepts=["invoice", "order"],
+            concept_rules={"order": "selection_rules: a sale is an order"},
+        )
+        assert (
+            "## REACHABLE\n- invoice\n- order\n  sub-types: europe_order\n"
+            "  selection_rules: a sale is an order\n"
+        ) in ddl
+        assert "## REACHABLE:" not in ddl
+
+    def test_nearby_list_stays_on_one_line_without_sub_types_or_rules(self):
+        ddl, _ = serialize_compact_ddl(
+            ["customer"], [], self._customer_order_ontology(), {"customer": None},
+            MetadataContextConfig(), menu_concepts=["invoice"],
+        )
+        assert "## REACHABLE: invoice\n" in ddl
+
+    def test_expanded_block_lists_its_sub_types_and_rules(self):
+        ddl, _ = serialize_compact_ddl(
+            ["customer"], [], self._customer_order_ontology(),
+            {"customer": None, "order": "customer"}, MetadataContextConfig(),
+            expand_minimal_concepts=["order"],
+            concept_rules={"order": "selection_rules: a sale is an order"},
+        )
+        block = ddl[ddl.index("### order"):]
+        assert "sub-types: europe_order\nselection_rules: a sale is an order" in block
+        assert "props:" not in block
+
+    def test_full_block_carries_its_rules_and_edges_their_rules(self):
+        """Phase 3: a concept's rules sit on its own block and a relationship's
+        rule on the rels: line that uses it, not in a list after the subgraph."""
+        ontology = self._customer_order_ontology()
+        edge = EdgeMeta(
+            from_concept="customer", relationship_name="placed", to_concept="order",
+            transitivity=1, is_mtm=False, is_inverse=False, cardinality="1:N",
+            description=None, is_self_ref=False,
+        )
+        ddl, _ = serialize_compact_ddl(
+            ["customer", "order"], [edge], ontology, {"customer": None, "order": "customer"},
+            MetadataContextConfig(),
+            concept_rules={"order": "selection_rules: a sale is an order"},
+            relationship_rules={"placed": "selection_rules: only confirmed orders"},
+        )
+        assert "-[placed, 1:N]-> order  # selection_rules: only confirmed orders" in ddl
+        order_block = ddl[ddl.index("### order"):]
+        assert "sub-types: europe_order\nselection_rules: a sale is an order" in order_block
+
+    def test_question_matches_name_props_measures_and_sub_types(self):
+        client = FakeClient(
+            {
+                "order": [_row("order_total"), _row("id"), _row("measure.total_revenue")],
+                "europe_order": [_row("id")],
+                "invoice": [_row("id")],
+            },
+            inheritance_rows=[{"concept": "europe_order", "inheritance": "order,thing"}],
+        )
         ontology = Ontology(client)
-        concepts = ["order", "europe_order"]
-        preds = {"order": None, "europe_order": "order"}
-        edges = []
-        cfg = MetadataContextConfig(include_logic_concepts=False)
-        ddl, _ = serialize_compact_ddl(concepts, edges, ontology, preds, cfg)
-        assert "subconcepts:" not in ddl
+        matches = question_matches(
+            "total revenue of europe orders by order total", ontology,
+            described=["order"], names_only=["invoice"],
+        )
+        assert matches == {
+            "order": "question matches: order_total (prop), total_revenue (measure), "
+                     "europe_order (sub-type)",
+        }
+
+    def test_question_matches_survive_the_cascade(self):
+        """Stage 4 hides props and measures; the matched names stay."""
+        client = FakeClient({"order": [_row("order_total"), _row("id")]})
+        ontology = Ontology(client)
+        cfg = MetadataContextConfig(metadata_context_filter_max_tokens=1)
+        ddl, stage = serialize_compact_ddl(
+            ["order"], [], ontology, {"order": None}, cfg,
+            question_matches={"order": "question matches: order_total (prop)"},
+        )
+        assert stage == 4
+        assert "props: [hidden by cascade" in ddl
+        assert "question matches: order_total (prop)" in ddl
+
+    def test_descriptions_come_from_sys_ontology_and_reach_concept_metadata(self):
+        client = FakeClient(
+            {"order": [_row("id")]},
+            inheritance_rows=[{"concept": "order", "inheritance": "thing", "description": "  A sale  "}],
+        )
+        ontology = Ontology(client)
+        assert ontology.description_of("order") == "A sale"
+        assert ontology.get_concept_metadata("order").description == "A sale"
+
+    def test_descriptions_are_capped_and_trimmed_before_rules(self):
+        long_desc = "word " * 100
+        ontology = _OntologyWithDesc(self._customer_order_ontology()._client, concept_descriptions={
+            "customer": long_desc, "invoice": long_desc,
+        })
+        cfg = MetadataContextConfig()
+        ddl, stage = serialize_compact_ddl(
+            ["customer"], [], ontology, {"customer": None}, cfg, menu_concepts=["invoice"],
+            concept_rules={"customer": "selection_rules: a buyer is a customer"},
+        )
+        assert stage == 1
+        card_line = next(l for l in ddl.splitlines() if l.startswith("description: "))
+        assert len(card_line) <= len("description: ") + 201 and card_line.endswith("…")
+        nearby_line = next(l for l in ddl.splitlines() if l.startswith("- invoice: "))
+        assert len(nearby_line) <= len("- invoice: ") + 81
+
+        tight = MetadataContextConfig(metadata_context_filter_max_tokens=1)
+        ddl4, stage4 = serialize_compact_ddl(
+            ["customer"], [], ontology, {"customer": None}, tight, menu_concepts=["invoice"],
+            concept_rules={"customer": "selection_rules: a buyer is a customer"},
+        )
+        assert stage4 == 4
+        assert "description:" not in ddl4 and "- invoice:" not in ddl4
+        assert "selection_rules: a buyer is a customer" in ddl4
+
+    def test_no_sub_types_line_without_sub_types(self):
+        ontology = self._order_with_subtype()
+        ddl, _ = serialize_compact_ddl(
+            ["europe_order"], [], ontology, {"europe_order": None}, MetadataContextConfig(),
+        )
+        assert "sub-types:" not in ddl
 
     def test_inheritance_section_not_emitted(self):
         """The ## INHERITANCE section was removed — even with inheritance rows
@@ -509,9 +636,9 @@ class TestSerializeCompactDDL:
         assert "## INHERITANCE" not in ddl
         assert "company :> organization" not in ddl
 
-    def test_incoming_block_lists_subgraph_sources(self):
-        """`incoming:` lists relationships from other concepts in the subgraph
-        pointing TO this concept. Format: `- <source>.<rel_name>`."""
+    def test_edges_listed_once_under_source_rels_without_incoming_block(self):
+        """Each edge appears once, under its source concept's `rels:`. There is
+        no reverse `incoming:` listing on the target."""
         client = FakeClient({
             "A": [_row("a1"), _row("to_b[B].b1")],
             "B": [_row("b1"), _row("to_c[C].c1")],
@@ -525,32 +652,13 @@ class TestSerializeCompactDDL:
         ddl, _ = serialize_compact_ddl(
             concepts, edges, ontology, preds, MetadataContextConfig(),
         )
-        # C's block should list A→C? No — only direct incoming (B→C).
-        c_block = ddl.split("### C [hop=2]")[1]
-        assert "incoming:" in c_block
-        assert "- B.to_c" in c_block
-        # B's block should list A→B.
-        b_block = ddl.split("### B [hop=1]")[1].split("### C")[0]
-        assert "incoming:" in b_block
-        assert "- A.to_b" in b_block
-
-    def test_incoming_block_absent_for_anchor_when_no_inbound(self):
-        """When the anchor has no in-subgraph inbound edges, no `incoming:`
-        block is emitted under it."""
-        client = FakeClient({
-            "A": [_row("a1"), _row("to_b[B].b1")],
-            "B": [_row("b1")],
-        })
-        ontology = Ontology(client)
-        edge_index = EdgeIndex(ontology)
-        concepts, preds, edges = retrieve_subgraph(
-            "A", edge_index, MetadataContextConfig(), max_hop=1,
-        )
-        ddl, _ = serialize_compact_ddl(
-            concepts, edges, ontology, preds, MetadataContextConfig(),
-        )
+        assert "incoming:" not in ddl
+        assert "- A.to_b" not in ddl
+        assert "- B.to_c" not in ddl
         a_block = ddl.split("### A [anchor]")[1].split("### B")[0]
-        assert "incoming:" not in a_block
+        assert "-[to_b" in a_block
+        b_block = ddl.split("### B [hop=1]")[1].split("### C")[0]
+        assert "-[to_c" in b_block
 
     def test_truncation_marker_only_emitted_when_concept_has_data(self):
         """At stage 4, `props: [hidden by cascade ...]` appears ONLY for
@@ -713,6 +821,9 @@ class _OntologyWithDesc(Ontology):
             return meta
         from dataclasses import replace
         return replace(meta, description=desc)
+
+    def description_of(self, concept):
+        return self._concept_descriptions.get(concept)
 
 
 class TestMandatoryRelsBlock:

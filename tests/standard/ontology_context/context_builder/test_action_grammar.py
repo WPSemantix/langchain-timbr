@@ -121,6 +121,26 @@ class TestGrammarNarrowing:
         assert "### Action: `expand_to`" not in sys_prompt
         assert "### Action: `reanchor`" not in sys_prompt
 
+    @pytest.mark.parametrize("allowed", [["build_path", "expand_to", "reanchor"], ["build_path"]])
+    def test_sub_types_are_defined_as_row_subsets_in_every_variant(self, allowed):
+        sys_prompt = _build_system_prompt(allowed)
+        assert "`sub-types:` under a concept lists its sub-types" in sys_prompt
+        assert "NOT relationships or separate concepts" in sys_prompt
+
+    def test_build_path_asks_for_conditions_not_purpose(self):
+        sys_prompt = _build_system_prompt(["build_path"])
+        assert '"conditions": ["<each entity or condition in the question, at most 8 words>' in sys_prompt
+        assert '"purpose"' not in sys_prompt
+
+    def test_parser_ignores_conditions_and_missing_purpose(self):
+        out = _parse_step1(json.dumps({
+            "action": "build_path",
+            "conditions": ["companies with PhD employees -> P2"],
+            "selected_paths": [{"path_id": "P1", "segments": [
+                {"from": "a", "rel": "has_b", "to": "b"}]}],
+        }))
+        assert out.selected_paths[0].purpose == ""
+
     def test_build_filter_messages_passes_allowed_actions(self):
         msgs = build_filter_messages(
             question="q", anchor="A", compact_ddl="## CONCEPTS\n",

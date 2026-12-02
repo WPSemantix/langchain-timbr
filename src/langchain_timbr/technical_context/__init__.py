@@ -85,10 +85,11 @@ def technical_context_scope():
         _scope.reset(token)
 
 
-def _scope_key(question, columns, schema, concept, config, llm):
+def _scope_key(question, columns, schema, concept, config, llm, priority_columns=None):
     return (
         question, schema, concept, llm_identity(llm), repr(config),
         tuple((c.get("name"), c.get("type", "")) for c in columns),
+        tuple(sorted(priority_columns or ())),
     )
 
 
@@ -100,6 +101,7 @@ def build_technical_context(
     conn_params: dict[str, Any],
     config: TechnicalContextConfig | None = None,
     llm=None,
+    priority_columns: set[str] | frozenset[str] | None = None,
 ) -> TechnicalContextResult:
     """Build technical context annotations for all columns.
 
@@ -119,6 +121,10 @@ def build_technical_context(
         concept: Concept/table name.
         conn_params: Connection parameters for statistics queries.
         config: Configuration (defaults to TechnicalContextConfig()).
+        priority_columns: Column names the path planner chose. Ranked like
+            value-matched columns. CATEGORICAL_ENUM ones are also protected from
+            trimming, so their full value list is shown; others (IDs, free text)
+            stay trimmable, so an LLM pick cannot blow the budget.
 
     Returns:
         TechnicalContextResult with column_annotations dict.
@@ -132,7 +138,7 @@ def build_technical_context(
     scope = _scope.get()
     scope_key = None
     if scope is not None:
-        scope_key = _scope_key(question, columns, schema, concept, config, llm)
+        scope_key = _scope_key(question, columns, schema, concept, config, llm, priority_columns)
         memoized = scope.get(scope_key)
         if memoized is not None:
             return memoized
@@ -287,9 +293,10 @@ def build_technical_context(
         if matches:
             matches_by_column[col_ref.name] = matches
 
-    # Update priority bands based on match status
+    # Update priority bands based on match status (planner-chosen columns rank
+    # as matched)
     for col_ref in col_refs:
-        has_match = col_ref.name in matches_by_column
+        has_match = col_ref.name in matches_by_column or col_ref.name in (priority_columns or ())
         col_ref.priority_band = compute_priority_band(col_ref.ontology_distance, has_match)
 
     # 7. Assemble per-column PAYLOADS (structured, pre-format)
@@ -314,7 +321,12 @@ def build_technical_context(
     for col_name, payload in payloads.items():
         if payload.matched_values:  # matched_values now only contains strong matches
             strong_matched_keys.add(col_name)
-    payloads = trim_to_budget(payloads, col_ref_map, strong_matched_keys, config)
+    # Planner-chosen categorical columns keep their full value list too.
+    protected_keys = strong_matched_keys | {
+        name for name in (priority_columns or ())
+        if name in col_ref_map and col_ref_map[name].semantic_type == SemanticType.CATEGORICAL_ENUM
+    }
+    payloads = trim_to_budget(payloads, col_ref_map, protected_keys, config)
 
     # 9. Format trimmed payloads into final annotation strings
     annotations: dict[str, str] = {}

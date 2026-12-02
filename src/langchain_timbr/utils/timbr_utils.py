@@ -16,6 +16,7 @@ from ..config import (
     http_keepalive, http_pool_maxsize, http_connect_timeout, http_read_timeout,
 )
 from .general import to_boolean
+from .error_classes import TimbrQueryError
 
 class _Snapshot:
     """One generation of cached entries for one ontology.
@@ -165,7 +166,14 @@ def _run_query_pooled(
         verify=verify_ssl,
         timeout=(http_connect_timeout, http_read_timeout),
     )
-    return timbr_http_connector._parse_response(response)
+    try:
+        return timbr_http_connector._parse_response(response)
+    except Exception as e:
+        if response.status_code == 200:
+            raise
+        # Same message as _parse_response, but keeps the status code so a 403
+        # can be told apart from a bad query (see error_classes).
+        raise TimbrQueryError(response.status_code, response.text) from e
 
 
 def build_server_url(url: str, thrift_host: str, thrift_port: int) -> str:

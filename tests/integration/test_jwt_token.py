@@ -53,6 +53,6 @@ class TestTimbrSqlAgentJWTAuthentication:
         assert "concept" in result, "Concept should be returned"
         assert len(result["rows"]) > 0, "Rows should be returned"
         assert "usage_metadata" in result, "Agent should return 'usage_metadata'"
-        assert len(result["usage_metadata"]) == 2 and 'determine_concept' in result["usage_metadata"] and 'generate_sql' in result["usage_metadata"], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
+        assert 'determine_concept' in result["usage_metadata"] and 'generate_sql' in result["usage_metadata"], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
 
 

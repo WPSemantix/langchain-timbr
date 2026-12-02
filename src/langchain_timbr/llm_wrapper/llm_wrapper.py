@@ -57,6 +57,13 @@ class LlmTypes(Enum):
   Timbr = 'timbr'
 
 
+def _text_parts(content: list) -> str:
+  return "".join(
+    part.get("text", "") if isinstance(part, dict) else str(part)
+    for part in content
+  )
+
+
 class LlmWrapper(LLM):
   """
   LlmWrapper is a unified interface for connecting to various Large Language Model (LLM) providers
@@ -482,6 +489,20 @@ class LlmWrapper(LLM):
     return sorted(models)
 
 
+  def invoke_message(self, prompt, **kwargs):
+    """Call the client and return its message, token usage included.
+
+    ``invoke`` (LangChain's ``LLM`` contract) returns only the text, which drops
+    ``usage_metadata``. Internal callers that record token usage use this instead;
+    list content (extended thinking) is flattened to its text parts.
+    """
+    response = self.client.invoke(prompt, **kwargs)
+    content = getattr(response, 'content', None)
+    if isinstance(content, list) and hasattr(response, 'model_copy'):
+      response = response.model_copy(update={"content": _text_parts(content)})
+    return response
+
+
   def _call(self, prompt, **kwargs):
     response = self.client.invoke(prompt, **kwargs)
     if hasattr(response, 'content'):
@@ -489,10 +510,7 @@ class LlmWrapper(LLM):
       # Models with extended thinking (e.g. Claude Sonnet 5) return a list of
       # content parts; only the text parts are the answer.
       if isinstance(content, list):
-        content = "".join(
-          part.get("text", "") if isinstance(part, dict) else str(part)
-          for part in content
-        )
+        content = _text_parts(content)
       return content
     return str(response)
 

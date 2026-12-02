@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 try:
-    from pydantic import BaseModel, ConfigDict, Field
+    from pydantic import BaseModel, ConfigDict, Field, field_validator
     _PYDANTIC_AVAILABLE = True
 except Exception:  # pragma: no cover — pydantic is a hard dep but stay defensive
     _PYDANTIC_AVAILABLE = False
@@ -29,7 +29,7 @@ class EdgeMeta:
     transitivity: int
     is_mtm: bool
     is_inverse: bool
-    cardinality: str            # 'N:M' | 'N:1' | '1:N' | '1:1'
+    cardinality: str            # 'N:M' | 'N:1' | '1:N' | '1:1' | 'unknown'
     description: Optional[str]
     is_self_ref: bool
 
@@ -97,6 +97,8 @@ if _PYDANTIC_AVAILABLE:
         # build_path payload — used only when action == "build_path"
         selected_concepts: list[str] = Field(default_factory=list)
         selected_properties: list[str] = Field(default_factory=list)
+        # No longer requested by the prompt (nothing reads it); still accepted
+        # so a response that includes it parses.
         selected_measures: list[str] = Field(default_factory=list)
         selected_paths: list[SelectedPath] = Field(default_factory=list)
         transitivity_overrides: list[TransitivityOverride] = Field(default_factory=list)
@@ -109,6 +111,12 @@ if _PYDANTIC_AVAILABLE:
         # cap is hit, the next prompt omits expand_to from the allowed
         # actions so the LLM literally cannot request it.
         expand_to: list[str] = Field(default_factory=list)
+
+        @field_validator("expand_to", mode="before")
+        @classmethod
+        def _expand_to_as_list(cls, value):
+            # Models sometimes send one target as a bare string.
+            return [value] if isinstance(value, str) else value
 
         # reanchor payload — used only when action == "reanchor". Names a
         # concept in the current subgraph the planner judges to be a better

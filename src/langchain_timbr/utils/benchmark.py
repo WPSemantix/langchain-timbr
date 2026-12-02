@@ -31,6 +31,7 @@ import re
 import uuid
 import warnings
 from datetime import datetime
+from difflib import SequenceMatcher
 from time import perf_counter
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -45,6 +46,7 @@ from .prompt_service import (
     get_benchmark_judge_prompt_template,
     get_benchmark_judge_results_prompt_template,
 )
+from .error_classes import INFRA, NON_RETRYABLE, classify_error
 from .timbr_utils import get_timbr_agent_options, get_timbr_benchmark_info, build_server_url
 from .timbr_llm_utils import (
     LLM_OUTPUT_RETRIES, LLMOutputError, _extract_json, _response_text, _with_output_feedback,
@@ -86,6 +88,70 @@ def _matches_expected_value(expected_value: Any, selected_value: Any) -> Optiona
     if expected_value is None:
         return True
     return _normalize_value(expected_value) == _normalize_value(selected_value)
+
+
+# ---------------------------------------------------------------------------
+# Scoring labels (infra errors, low evidence, KB items, rates)
+# ---------------------------------------------------------------------------
+
+INFRA_ERROR = "infra_error"
+"""Status of a question that failed for a reason no SQL could fix (server down, no permission)."""
+
+_PASSING = ("correct", "partial")
+
+# A KB example counts as the benchmark question itself at this similarity or above.
+_SAME_QUESTION_RATIO = 0.9
+
+
+def _is_zero_or_null(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        return float(value) == 0
+    except (TypeError, ValueError):
+        return str(value).strip() == ""
+
+
+def _is_trivial_result(rows: Optional[List[Dict[str, Any]]]) -> bool:
+    """No rows, or one row holding a single 0 / NULL value."""
+    if not rows:
+        return True
+    if len(rows) != 1 or not isinstance(rows[0], dict) or len(rows[0]) != 1:
+        return False
+    return _is_zero_or_null(next(iter(rows[0].values())))
+
+
+def _normalize_question(text: str) -> str:
+    return re.sub(r"[\W_]+", " ", (text or "").lower()).strip()
+
+
+def _is_same_question(a: str, b: str) -> bool:
+    na, nb = _normalize_question(a), _normalize_question(b)
+    if not na or not nb:
+        return False
+    return na == nb or SequenceMatcher(None, na, nb).ratio() >= _SAME_QUESTION_RATIO
+
+
+def _kb_items(llm_result: Dict[str, Any], question: str) -> Optional[List[Dict[str, Any]]]:
+    """The KB examples the agent's prompt used; ``None`` when the result does not say."""
+    chain_context = llm_result.get("chain_context")
+    memory = chain_context.get("memory") if isinstance(chain_context, dict) else None
+    if memory is None:
+        return None
+    return [
+        {
+            "knowledge_base": e.get("knowledge_base") or "",
+            "example_name": e.get("example_name") or "",
+            "question": e.get("question") or "",
+            "same_question": _is_same_question(e.get("question") or "", question),
+        }
+        for e in (getattr(memory, "kb_examples", None) or [])
+        if isinstance(e, dict)
+    ]
+
+
+def _rate(count: int, total: int) -> float:
+    return round(count / total * 100, 2) if total > 0 else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -200,10 +266,17 @@ class BenchmarkScorer:
             expected_rows_error: Why ``correct_sql`` could not be executed, if it failed.
 
         Returns a dict with keys:
-            ``assessment``    – ``"correct"``, ``"partial"``, or ``"incorrect"``
-            ``scoring_method``– ``"llm_judge"``, or ``"error"`` when no verdict was produced
+            ``assessment``    – ``"correct"``, ``"partial"``, ``"incorrect"``, or ``"infra_error"``
+                                when the query or the judge failed for a reason no SQL could fix
+                                (server unreachable, timeout, no permission)
+            ``scoring_method``– ``"llm_judge"``, ``"error"`` when no verdict was produced, or ``"infra"``
             ``reasoning``     – human-readable explanation string
+            ``error_class``   – only for ``"infra_error"``: ``"infra"`` or ``"permission"``
         """
+        error_class = classify_error(execution_error) if execution_error else None
+        if error_class:
+            return _infra_result(f"Query failed to execute: {execution_error}"[:5000], error_class)
+
         if not generated_sql or not generated_sql.strip():
             return _error_result("No SQL query was generated")
 
@@ -236,6 +309,9 @@ class BenchmarkScorer:
 
         except Exception as exc:
             logger.warning(f"LLM judge scoring failed: {exc}")
+            error_class = classify_error(exc)
+            if error_class:
+                return _infra_result(f"LLM judge scoring failed: {str(exc)}"[:5000], error_class)
             return _error_result(f"LLM judge scoring failed: {str(exc)}")
 
     # ------------------------------------------------------------------
@@ -345,6 +421,15 @@ def _error_result(reasoning: str) -> Dict[str, Any]:
         "assessment": "incorrect",
         "reasoning": reasoning,
         "scoring_method": "error",
+    }
+
+
+def _infra_result(reasoning: str, error_class: str) -> Dict[str, Any]:
+    return {
+        "assessment": INFRA_ERROR,
+        "reasoning": reasoning,
+        "scoring_method": "infra",
+        "error_class": error_class,
     }
 
 
@@ -478,13 +563,33 @@ def run_benchmark(
         * ``duration_ms`` – time (ms) the agent / chain took to complete this
           question, averaged across iterations (each iteration's own time is in
           ``iterations_detail``). Scoring time is not included.
-        * ``status`` – ``"correct"``, ``"partial"``, or ``"incorrect"``
-        * ``scoring_method`` – ``"llm_judge"``, or ``"error"`` when no verdict
-          was produced (no SQL, a failed query, or a judge failure)
+        * ``status`` – ``"correct"``, ``"partial"``, ``"incorrect"``, ``"inconsistent"``
+          (iterations disagree), or ``"infra_error"``: the query or the judge failed for a
+          reason no SQL could fix (server unreachable, timeout, no permission). An infra
+          failure is retried once; ``infra_error`` questions are left out of the rates.
+        * ``scoring_method`` – ``"llm_judge"``, ``"error"`` when no verdict
+          was produced (no SQL, a failed query, or a judge failure), or ``"infra"``
         * ``score_reasoning`` – human-readable scoring explanation
+        * ``error_class`` – only for ``infra_error``: ``"infra"`` or ``"permission"``
+        * ``gold_error`` – why ``correct_sql`` failed to execute, when it did
+        * ``low_evidence`` – (full execution with ``correct_sql``) ``True`` when both
+          results are empty or a single 0/NULL, so a match proves little. The verdict
+          is unchanged.
+        * ``kb_items`` – the knowledge-base examples the agent's prompt used
+          (``knowledge_base``, ``example_name``, ``question``, ``same_question``: the
+          example is this benchmark question); ``None`` when unknown
+        * ``pass_at_1`` / ``pass_all`` / ``flips`` – (iterations > 1) first iteration
+          passed, every iteration passed, number of status changes between iterations
 
         A special ``"_summary"`` key contains aggregate statistics and the run
-        configuration.
+        configuration. ``correct_rate`` counts correct + partial over the questions
+        that got a verdict; ``availability`` is the share that did. Also reported:
+        ``infra_error_count``, ``gold_error_count``, ``low_evidence_count``,
+        ``non_empty_correct_rate``, ``kb_same_question_count``,
+        ``kb_same_question_correct_rate`` / ``kb_new_question_correct_rate``, and with
+        iterations > 1 ``pass_at_1_rate`` / ``pass_all_rate`` / ``total_flips``. With
+        ``BENCHMARK_STRICT_CORRECT_RATE=true``: ``strict_correct_count`` /
+        ``strict_correct_rate`` (correct only).
 
     Raises:
         ValueError: If *benchmark_name* is missing, if *queries* cannot be resolved, or if
@@ -738,7 +843,7 @@ def run_benchmark(
     # Benchmark loop
     # ------------------------------------------------------------------
     benchmark_results: Dict[str, Any] = copy.deepcopy(queries)
-    correct_count = partial_count = incorrect_count = inconsistent_count = error_count = 0
+    correct_count = partial_count = incorrect_count = inconsistent_count = error_count = infra_error_count = 0
     total_tokens_used = 0
     completed_count = 0
 
@@ -759,23 +864,31 @@ def run_benchmark(
         # Execute correct SQL once (outside iteration loop) so the judge can compare
         # the agent's rows with the expected rows. In generate_sql_only mode we never
         # execute SQL, so skip this. On failure the judge falls back to judging SQL.
+        # It runs on the question's own ontology when given; an infra failure is retried once.
         expected_rows: Optional[List[Dict[str, Any]]] = None
         expected_rows_error: Optional[str] = None
         if execution == "full" and correct_sql:
-            try:
-                expected_rows = timbr_http_connector.run_query(
-                    query=correct_sql.replace(";", ""),
-                    url=resolved_url,
-                    token=resolved_token,
-                    ontology=resolved_ontology,
-                    verify_ssl=verify_ssl,
-                    is_jwt=is_jwt,
-                    jwt_tenant_id=jwt_tenant_id,
-                ) or []
-            except Exception as exc:
-                logger.warning(f"  [{question_id}] Failed to execute correct SQL: {exc}")
-                expected_rows = None
-                expected_rows_error = str(exc)[:500]
+            for attempt in range(2):
+                try:
+                    expected_rows = timbr_http_connector.run_query(
+                        query=correct_sql.replace(";", ""),
+                        url=resolved_url,
+                        token=resolved_token,
+                        ontology=expected_ontology or resolved_ontology,
+                        verify_ssl=verify_ssl,
+                        is_jwt=is_jwt,
+                        jwt_tenant_id=jwt_tenant_id,
+                    ) or []
+                    expected_rows_error = None
+                    break
+                except Exception as exc:
+                    expected_rows = None
+                    expected_rows_error = str(exc)[:500]
+                    if attempt == 0 and classify_error(exc) == INFRA:
+                        logger.info(f"  [{question_id}] Correct SQL hit an infra error, retrying once: {exc}")
+                        continue
+                    logger.warning(f"  [{question_id}] Failed to execute correct SQL: {exc}")
+                    break
 
         # ------------------------------------------------------------------
         # Iterations inner loop
@@ -793,28 +906,39 @@ def run_benchmark(
             # ---- Execute via agent or SQL-only chain ----
             # Only the agent / chain call is timed: expected-SQL execution and
             # scoring are benchmark overhead, not part of answering the input.
+            # An infra failure (server unreachable, timeout) is retried once.
             iter_start = perf_counter()
-            try:
-                if execution == "generate_sql_only":
-                    raw = sql_chain.invoke({"prompt": question_text})  # type: ignore[union-attr]
-                    # Normalise the chain result to the same shape as agent_executor output
-                    llm_result: Dict[str, Any] = {
-                        "sql": raw.get("sql"),
-                        "rows": [],
-                        "answer": "",
-                        "ontology": raw.get("ontology") or resolved_ontology,
-                        "concept": raw.get("concept"),
-                        "schema": raw.get("schema"),
-                        "error": raw.get("error"),
-                        "reasoning_status": raw.get("reasoning_status"),
-                        "identify_concept_reason": raw.get("identify_concept_reason"),
-                        "generate_sql_reason": raw.get("generate_sql_reason"),
-                        "usage_metadata": raw.get("generate_sql_usage_metadata") or {},
-                    }
-                else:
-                    llm_result = agent_executor.invoke({"input": question_text})  # type: ignore[misc]
-            except Exception as exc:
-                llm_result = {"sql": None, "rows": [], "error": str(exc), "usage_metadata": {}}
+            for attempt in range(2):
+                try:
+                    if execution == "generate_sql_only":
+                        raw = sql_chain.invoke({"prompt": question_text})  # type: ignore[union-attr]
+                        # Normalise the chain result to the same shape as agent_executor output
+                        llm_result: Dict[str, Any] = {
+                            "sql": raw.get("sql"),
+                            "rows": [],
+                            "answer": "",
+                            "ontology": raw.get("ontology") or resolved_ontology,
+                            "concept": raw.get("concept"),
+                            "schema": raw.get("schema"),
+                            "error": raw.get("error"),
+                            "reasoning_status": raw.get("reasoning_status"),
+                            "identify_concept_reason": raw.get("identify_concept_reason"),
+                            "generate_sql_reason": raw.get("generate_sql_reason"),
+                            "usage_metadata": raw.get("generate_sql_usage_metadata") or {},
+                            "chain_context": raw.get("chain_context"),
+                        }
+                    else:
+                        llm_result = agent_executor.invoke({"input": question_text})  # type: ignore[misc]
+                except Exception as exc:
+                    llm_result = {"sql": None, "rows": [], "error": str(exc), "usage_metadata": {},
+                                  "error_class": classify_error(exc)}
+                error_class = (
+                    (llm_result.get("error_class") or classify_error(llm_result.get("error")))
+                    if llm_result.get("error") else None
+                )
+                if error_class != INFRA or attempt == 1:
+                    break
+                logger.info(f"  {iter_label} infra error, retrying once: {llm_result.get('error')}")
             iter_duration_ms = int((perf_counter() - iter_start) * 1000)
             question_duration_total_ms += iter_duration_ms
 
@@ -834,18 +958,25 @@ def run_benchmark(
             question_tokens_total += iter_tokens
 
             # ---- Score ----
-            score_result = scorer.score_result(
-                question=question_text,
-                generated_sql=generated_sql,
-                answer=llm_result.get("answer") or "",
-                generated_rows=generated_rows,
-                expected_sql=correct_sql,
-                expected_answer=expected_answer,
-                expected_rows=expected_rows,
-                execution_error=llm_result.get("error"),
-                execution_mode=execution,
-                expected_rows_error=expected_rows_error,
-            )
+            if error_class in NON_RETRYABLE:
+                score_result = _infra_result(f"Query failed to execute: {llm_result.get('error')}"[:5000], error_class)
+            else:
+                for attempt in range(2):
+                    score_result = scorer.score_result(
+                        question=question_text,
+                        generated_sql=generated_sql,
+                        answer=llm_result.get("answer") or "",
+                        generated_rows=generated_rows,
+                        expected_sql=correct_sql,
+                        expected_answer=expected_answer,
+                        expected_rows=expected_rows,
+                        execution_error=llm_result.get("error"),
+                        execution_mode=execution,
+                        expected_rows_error=expected_rows_error,
+                    )
+                    # The judge itself hit an infra error: retry once.
+                    if score_result.get("error_class") != INFRA:
+                        break
 
             iter_status: str = score_result["assessment"]
             iter_entry: Dict[str, Any] = {
@@ -858,25 +989,29 @@ def run_benchmark(
             }
             if "reasoning" in score_result:
                 iter_entry["score_reasoning"] = score_result["reasoning"]
+            if score_result.get("error_class"):
+                iter_entry["error_class"] = score_result["error_class"]
             iteration_results.append(iter_entry)
 
-            last_llm_result = llm_result
-            last_score_result = score_result
+            # The question-level fields describe the last iteration that got a verdict.
+            if iter_status != INFRA_ERROR or not last_llm_result:
+                last_llm_result = llm_result
+                last_score_result = score_result
 
             logger.info(f"  {iter_label} → {iter_status.upper()}")
 
         # ---- Determine final status and consistency ----
-        if number_of_iterations == 1:
-            result_status: str = iteration_results[0]["status"]
-            consistent = True
+        # Iterations that ended in an infra error have no verdict and are ignored.
+        scored_statuses = [r["status"] for r in iteration_results if r["status"] != INFRA_ERROR]
+        consistent = len(set(scored_statuses)) <= 1
+        if not scored_statuses:
+            result_status: str = INFRA_ERROR
+            infra_error_count += 1
+        elif consistent:
+            result_status = scored_statuses[0]
         else:
-            statuses = [r["status"] for r in iteration_results]
-            consistent = len(set(statuses)) == 1
-            if consistent:
-                result_status = statuses[0]
-            else:
-                result_status = "inconsistent"
-                inconsistent_count += 1
+            result_status = "inconsistent"
+            inconsistent_count += 1
 
         if had_error_in_any_iteration:
             error_count += 1
@@ -904,11 +1039,29 @@ def run_benchmark(
         benchmark_results[question_id]["scoring_method"] = last_score_result.get("scoring_method", "error")
         if "reasoning" in last_score_result:
             benchmark_results[question_id]["score_reasoning"] = last_score_result["reasoning"]
+        if result_status == INFRA_ERROR:
+            benchmark_results[question_id]["error_class"] = last_score_result.get("error_class")
+        if expected_rows_error:
+            benchmark_results[question_id]["gold_error"] = expected_rows_error
+        # Both results empty or a single 0/NULL: a match proves little. A label only;
+        # the judge's verdict stands.
+        if execution == "full" and expected_rows is not None and result_status != INFRA_ERROR:
+            benchmark_results[question_id]["low_evidence"] = (
+                _is_trivial_result(expected_rows) and _is_trivial_result(last_llm_result.get("rows"))
+            )
+        benchmark_results[question_id]["kb_items"] = _kb_items(last_llm_result, question_text)
 
         # Store per-iteration detail and consistency flag when iterations > 1
         if number_of_iterations > 1:
             benchmark_results[question_id]["iterations_detail"] = iteration_results
             benchmark_results[question_id]["consistent"] = consistent
+            benchmark_results[question_id]["pass_at_1"] = bool(scored_statuses) and scored_statuses[0] in _PASSING
+            benchmark_results[question_id]["pass_all"] = (
+                bool(scored_statuses) and all(s in _PASSING for s in scored_statuses)
+            )
+            benchmark_results[question_id]["flips"] = sum(
+                a != b for a, b in zip(scored_statuses, scored_statuses[1:])
+            )
 
         if result_status == "correct":
             correct_count += 1
@@ -916,7 +1069,7 @@ def run_benchmark(
             partial_count += 1
         elif result_status == "incorrect":
             incorrect_count += 1
-        # "inconsistent" is already counted above
+        # "inconsistent" and "infra_error" are already counted above
 
         completed_count += 1
         _log_benchmark_update_completed(
@@ -935,7 +1088,44 @@ def run_benchmark(
     # ------------------------------------------------------------------
     end_time = datetime.now()
     duration_ms = int((end_time - start_time).total_seconds() * 1000)
-    correct_rate = round((correct_count + partial_count) / total_questions * 100, 2) if total_questions > 0 else 0.0
+
+    # Rates are over the questions that got a verdict: infra errors are reported as
+    # availability, not counted as wrong answers.
+    question_results = [r for r in benchmark_results.values() if isinstance(r, dict)]
+    scored = [r for r in question_results if r["status"] != INFRA_ERROR]
+    non_empty = [r for r in scored if not r.get("low_evidence")]
+    def _kb_same(r: Dict[str, Any]) -> bool:
+        return any(i["same_question"] for i in (r.get("kb_items") or []))
+
+    kb_same = [r for r in scored if _kb_same(r)]
+    kb_new = [r for r in scored if not _kb_same(r)]
+
+    def _passing_rate(rows: List[Dict[str, Any]]) -> float:
+        return _rate(sum(r["status"] in _PASSING for r in rows), len(rows))
+
+    score_stats: Dict[str, Any] = {
+        "correct_count": correct_count + partial_count,  # Count partial as correct for the summary log
+        "partial_count": partial_count,
+        "incorrect_count": incorrect_count,
+        "inconsistent_count": inconsistent_count,
+        "error_count": error_count,
+        "correct_rate": _rate(correct_count + partial_count, len(scored)),
+        "infra_error_count": infra_error_count,
+        "availability": _rate(len(scored), total_questions),
+        "gold_error_count": sum(1 for r in question_results if r.get("gold_error")),
+        "low_evidence_count": sum(1 for r in scored if r.get("low_evidence")),
+        "non_empty_correct_rate": _passing_rate(non_empty),
+        "kb_same_question_count": len(kb_same),
+        "kb_same_question_correct_rate": _passing_rate(kb_same),
+        "kb_new_question_correct_rate": _passing_rate(kb_new),
+    }
+    if config.benchmark_strict_correct_rate:
+        score_stats["strict_correct_count"] = correct_count
+        score_stats["strict_correct_rate"] = _rate(correct_count, len(scored))
+    if number_of_iterations > 1:
+        score_stats["pass_at_1_rate"] = _rate(sum(r["pass_at_1"] for r in scored), len(scored))
+        score_stats["pass_all_rate"] = _rate(sum(r["pass_all"] for r in scored), len(scored))
+        score_stats["total_flips"] = sum(r["flips"] for r in question_results)
 
     _log_benchmark_history(
         url=server_url,
@@ -948,12 +1138,7 @@ def run_benchmark(
             "end_time": end_time.strftime("%Y-%m-%d %H:%M:%S"),
             "duration": duration_ms,
             "number_of_questions": total_questions,
-            "correct_count": correct_count + partial_count,  # Count partial as correct for the summary log
-            "partial_count": partial_count,
-            "incorrect_count": incorrect_count,
-            "inconsistent_count": inconsistent_count,
-            "error_count": error_count,
-            "correct_rate": correct_rate,
+            **score_stats,
             "execution": execution,
             "number_of_iterations": number_of_iterations,
             "total_tokens_used": total_tokens_used,
@@ -970,12 +1155,7 @@ def run_benchmark(
     # ------------------------------------------------------------------
     benchmark_results["_summary"] = {
         "total_questions": total_questions,
-        "correct_count": correct_count + partial_count,  # Count partial as correct for the summary log
-        "partial_count": partial_count,
-        "incorrect_count": incorrect_count,
-        "inconsistent_count": inconsistent_count,
-        "error_count": error_count,
-        "correct_rate": correct_rate,
+        **score_stats,
         "total_tokens_used": total_tokens_used,
         "timestamp": start_time.isoformat(),
         "duration_ms": duration_ms,

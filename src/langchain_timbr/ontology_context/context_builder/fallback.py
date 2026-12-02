@@ -46,6 +46,10 @@ logger = logging.getLogger(__name__)
 # caller observes ``stats["fallback_safety_cap_tripped"] = True`` via the
 # orchestrator (see build_filtered.py).
 _SAFETY_PATH_LIMIT = 1000
+# Edges walked before the DFS gives up. The path limit only counts paths that
+# reach a target, so on its own it never stops a deep walk that finds none —
+# which matters once expand_to raises ``length_cap`` toward max_graph_depth.
+_SAFETY_STEP_LIMIT = 50000
 
 
 def generate_fallback_paths(
@@ -78,14 +82,25 @@ def generate_fallback_paths(
     candidates: List[SelectedPath] = []
     seen_keys: Set[Tuple[Tuple[str, str, str], ...]] = set()
     counter = 0
+    steps = 0
 
     def _walk(current: str, visited: Set[str], segments: List[EdgeMeta]) -> bool:
         """DFS one step from ``current``. Returns True to keep going, False to
         signal the safety cap was tripped and the caller should abort."""
-        nonlocal counter
+        nonlocal counter, steps
         if len(segments) >= length_cap:
             return True
         for edge in edge_index.outbound_edges(current):
+            steps += 1
+            if steps > _SAFETY_STEP_LIMIT:
+                logger.error(
+                    "Fallback path enumeration walked %d edges without "
+                    "finishing (anchor=%r, targets=%s, length_cap=%d) — "
+                    "aborting DFS with %d path(s).",
+                    _SAFETY_STEP_LIMIT, anchor, sorted(targets), length_cap,
+                    len(candidates),
+                )
+                return False
             nxt = edge.to_concept
             if nxt in visited:
                 continue  # no node revisits

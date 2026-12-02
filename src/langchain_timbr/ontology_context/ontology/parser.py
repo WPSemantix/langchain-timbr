@@ -279,7 +279,7 @@ def parse_describe_output(
         # relationship declared on a parent concept (e.g. has_employee on
         # organization) propagates its is_mtm / join-key signal down to the
         # child (company). Without this, inherited m2m rels silently report
-        # is_mtm=False and degrade to '1:N' in derive_cardinality.
+        # is_mtm=False and degrade to 'unknown' in derive_cardinality.
         entry = relationship_meta_lookup.get((name, rel_name))
         if entry is None:
             for parent in inheritance_chain:

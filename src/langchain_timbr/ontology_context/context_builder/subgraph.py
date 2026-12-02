@@ -142,6 +142,10 @@ def serialize_compact_ddl(
     *,
     menu_concepts: List[str] | None = None,
     expand_minimal_concepts: List[str] | None = None,
+    concept_rules: Dict[str, str] | None = None,
+    relationship_rules: Dict[str, str] | None = None,
+    question_matches: Dict[str, str] | None = None,
+    route_lines: List[str] | None = None,
 ) -> Tuple[str, int]:
     """Serialize the subgraph as the concept-centric Compact DDL.
 
@@ -157,8 +161,6 @@ def serialize_compact_ddl(
         rels:
           -[<rel>, <card>]-> <target>  # <rel_description>
           -[<rel>, <card>]-> <self>    # recursive | <rel_description>
-        incoming:
-          - <source_concept>.<rel_name>
 
         ### <expanded_concept> [hop=N]   <-- minimal block, used for expand_to
         description: <concept_description>
@@ -166,13 +168,15 @@ def serialize_compact_ddl(
           -[<rel>, <card>]-> <target>   # <rel_description>
           -[<rel>, <card>]-> <other_target>   # may point at a ## REACHABLE name
 
+        ## ROUTES
+            (``route_lines`` from expand_to, verbatim; never cut by the cascade)
+
         ## REACHABLE: name1, name2, name3
             (only emitted when ``menu_concepts`` is non-empty)
 
     Self-referential relationships are inlined within each concept's ``rels:``
-    block, marked with a ``# recursive`` annotation. The ``incoming:`` block
-    lists relationships from OTHER concepts in the rendered subgraph that
-    point TO this concept; self-refs are intentionally NOT duplicated there.
+    block, marked with a ``# recursive`` annotation. Each edge appears once,
+    under its source concept's ``rels:`` (no reverse ``incoming:`` listing).
 
     The ``## REACHABLE`` band lists names-only of concepts that were demoted
     out of the detail band by the concept pre-filter (token or count
@@ -185,7 +189,7 @@ def serialize_compact_ddl(
         heading + ``description:`` line + ``rels:`` block listing the
         concept's COMPLETE outgoing edges (bounded by the BFS-truncated
         edge set, i.e. targets within ``max_graph_depth`` of the anchor). No
-        ``props:``, ``measures:``, or ``incoming:`` — only the outgoing
+        ``props:`` or ``measures:`` — only the outgoing
         rels: opens up. Edges may point at concepts still in
         ``## REACHABLE``; those target names stay in REACHABLE (visibility
         does NOT promote them — only the named ``expand_to`` targets and
@@ -247,6 +251,10 @@ def serialize_compact_ddl(
             stage, concepts, kept_edges, ontology, hop_by_concept, config,
             menu_concepts=menu_concepts or [],
             expand_minimal_concepts=expand_minimal_list,
+            concept_rules=concept_rules,
+            relationship_rules=relationship_rules,
+            question_matches=question_matches,
+            route_lines=route_lines,
         )
         last_text = text
         last_stage = stage
@@ -265,21 +273,25 @@ def _render(
     *,
     menu_concepts: List[str] | None = None,
     expand_minimal_concepts: List[str] | None = None,
+    concept_rules: Dict[str, str] | None = None,
+    relationship_rules: Dict[str, str] | None = None,
+    question_matches: Dict[str, str] | None = None,
+    route_lines: List[str] | None = None,
 ) -> str:
     """Render the concept-centric DDL at the given cascade stage (1..4).
 
     Cascade (applies to FULL-detail blocks only — minimal blocks always emit
     just description + full outgoing rels regardless of stage):
-      1 — full output (props + measures + rels + incoming + type hints)
+      1 — full output (props + measures + rels + type hints)
       2 — drop ``[dec]``/``[int]`` type hints (keep raw ``num``)
-      3 — drop ``measures:`` lines entirely (keep props + rels + incoming)
-      4 — drop ``props:`` lines entirely (keep only concept headings + rels + incoming)
+      3 — drop ``measures:`` lines entirely (keep props + rels)
+      4 — drop ``props:`` lines entirely (keep only concept headings + rels)
 
     Always preserved: concept headings with hop labels and (when known)
     ``description:`` line, ``rels:`` block (mandatory for every concept block
     — sentinel ``rels: (none)`` when there are no outgoing edges in scope),
-    self-refs inlined with a ``# recursive`` annotation, ``incoming:`` lines
-    for full blocks, and the ``## REACHABLE`` menu band when non-empty.
+    self-refs inlined with a ``# recursive`` annotation, and the
+    ``## REACHABLE`` menu band when non-empty.
 
     Minimal-block rels: render the concept's COMPLETE outgoing rels (within
     the BFS-truncated edge set, which already bounds targets to within
@@ -304,19 +316,11 @@ def _render(
     out.append("## CONCEPTS")
     out.append("")
 
-    # Pre-build outgoing/incoming edge indexes covering both detail and
-    # minimal blocks. Outgoing self-refs are included for full blocks;
-    # incoming only counts edges from other concepts that are themselves
-    # rendered (in either band).
+    # Pre-build the outgoing edge index covering both detail and minimal
+    # blocks. Outgoing self-refs are included for full blocks.
     outgoing_by_concept: Dict[str, List[EdgeMeta]] = {}
-    incoming_by_concept: Dict[str, List[EdgeMeta]] = {}
     for e in edges:
         outgoing_by_concept.setdefault(e.from_concept, []).append(e)
-        if e.is_self_ref:
-            continue
-        if e.from_concept not in all_concepts_in_render:
-            continue
-        incoming_by_concept.setdefault(e.to_concept, []).append(e)
 
     ordered = sorted(
         all_concepts_in_render,
@@ -330,9 +334,10 @@ def _render(
         else:
             out.append(f"### {c}")
 
-        # Universal description (Part A of Fix 4): emit when present. Skips
-        # silently when the source has no description on file.
-        desc = _get_concept_description(ontology, c)
+        # Description: capped, and dropped at stage 4 with the props — it says
+        # WHAT a concept is, while rules (never dropped) say WHEN to use it.
+        # Skips silently when the source has no description on file.
+        desc = _get_concept_description(ontology, c, _card_description_chars()) if stage <= 3 else None
         if desc:
             out.append(f"description: {desc}")
 
@@ -342,8 +347,8 @@ def _render(
             # bounded automatically by the BFS-truncated edge set to within
             # max_graph_depth of the anchor). One expand reveals the full chain;
             # the planner can build_path STRAIGHT THROUGH this concept on
-            # the next round without a second expand_to. No props/measures/
-            # incoming on minimal blocks — only the rels: surface opens up.
+            # the next round without a second expand_to. No props/measures
+            # on minimal blocks — only the rels: surface opens up.
             # rels: is mandatory; sentinel `(none)` when there are no
             # in-scope outgoing edges, so the LLM can distinguish a leaf
             # from missing data.
@@ -351,8 +356,10 @@ def _render(
                 outgoing_by_concept.get(c, []),
                 with_descriptions=True,
                 sentinel_when_empty=True,
+                rel_rules=relationship_rules,
             )
             out.extend(rels_block)
+            out.extend(_card_extras(c, ontology, concept_rules, question_matches))
             out.append("")
             continue
 
@@ -386,21 +393,20 @@ def _render(
             with_descriptions=True,
             sentinel_when_empty=True,
             rel_props=_relationship_props(c, ontology) if include_props else None,
+            rel_rules=relationship_rules,
         )
         out.extend(rels_block)
 
-        # incoming relationships from other rendered concepts.
-        incoming_block = _build_incoming_block(
-            incoming_by_concept.get(c, []),
-        )
-        out.extend(incoming_block)
+        # Sub-types, always: a question term can name a sub-type the planner
+        # would otherwise go looking for elsewhere. Names only; the SQL step
+        # owns the `_type_of_*` flags. Then the concept's own KB rules.
+        out.extend(_card_extras(c, ontology, concept_rules, question_matches))
 
-        # sub-concepts (when include_logic_concepts is enabled)
-        if config.include_logic_concepts:
-            subs = _sub_concepts(ontology, c)
-            if subs:
-                out.append(f"subconcepts: {', '.join(subs)}")
+        out.append("")
 
+    # ---- ROUTES revealed by expand_to (pre-rendered by the caller) -------
+    if route_lines:
+        out.extend(route_lines)
         out.append("")
 
     # ---- REACHABLE menu band (names-only, recoverable via expand_to) -----
@@ -421,7 +427,21 @@ def _render(
                 seen.add(c)
                 ordered_unique.append(c)
         if ordered_unique:
-            out.append("## REACHABLE: " + ", ".join(ordered_unique))
+            extras = {c: _card_extras(c, ontology, concept_rules, question_matches) for c in ordered_unique}
+            # Short descriptions only in the untrimmed render (stage 1).
+            short = {
+                c: _get_concept_description(ontology, c, _NEARBY_DESCRIPTION_CHARS) if stage == 1 else None
+                for c in ordered_unique
+            }
+            if any(extras.values()) or any(short.values()):
+                # One entry per line, so a name keeps its description, sub-types
+                # and rules next to it: the planner picks what to expand from these.
+                out.append("## REACHABLE")
+                for c in ordered_unique:
+                    out.append(f"- {c}: {short[c]}" if short[c] else f"- {c}")
+                    out.extend("  " + line for line in extras[c])
+            else:
+                out.append("## REACHABLE: " + ", ".join(ordered_unique))
             out.append("")
 
     return "\n".join(out).rstrip() + "\n"
@@ -602,6 +622,7 @@ def _build_rels_block(
     with_descriptions: bool = True,
     sentinel_when_empty: bool = False,
     rel_props: Dict[str, List[str]] | None = None,
+    rel_rules: Dict[str, str] | None = None,
 ) -> List[str]:
     """Build the ``rels:`` block listing outgoing edges (including self-refs).
 
@@ -625,6 +646,8 @@ def _build_rels_block(
             matters for expand_to-promoted concepts).
         rel_props: relationship name -> the relationship's own properties
             (many-to-many additional properties), annotated as ``props: ...``.
+        rel_rules: relationship name -> its rendered KB rules, annotated on
+            the line that uses it.
 
     Returns ``[]`` when the concept has no outgoing rels AND
     ``sentinel_when_empty=False`` — matches legacy behavior for callers
@@ -648,53 +671,45 @@ def _build_rels_block(
             annotations.append(e.description)
         if rel_props and rel_props.get(e.relationship_name):
             annotations.append(f"props: {', '.join(rel_props[e.relationship_name])}")
+        if rel_rules and rel_rules.get(e.relationship_name):
+            annotations.append(" | ".join(rel_rules[e.relationship_name].split("\n")))
         if annotations:
             line += "  # " + " | ".join(annotations)
         lines.append(line)
     return lines
 
 
-def _get_concept_description(ontology: Ontology, concept: str) -> str | None:
-    """Look up the concept's description from ontology metadata.
+# Nearby-list entries get a one-glance description; cards use identify's cap.
+_NEARBY_DESCRIPTION_CHARS = 80
+
+
+def _card_description_chars() -> int:
+    from ... import config
+    return config.identify_concept_context_desc_max_chars
+
+
+def _get_concept_description(
+    ontology: Ontology, concept: str, max_chars: int | None = None,
+) -> str | None:
+    """Look up the concept's description from ``sys_ontology`` (no describe
+    call, so it works for nearby concepts), cut at a word boundary to
+    ``max_chars`` when given.
 
     Returns ``None`` when the concept is unknown to the ontology or has no
     description on file. Defensive against missing/raising lookups so that
     a metadata gap never breaks DDL rendering.
     """
     try:
-        meta = ontology.get_concept_metadata(concept)
+        desc = ontology.description_of(concept)
     except Exception:
         return None
-    desc = getattr(meta, "description", None)
-    if desc is None:
+    desc = str(desc or "").strip()
+    if not desc:
         return None
-    desc = str(desc).strip()
-    return desc or None
-
-
-def _build_incoming_block(incoming: List[EdgeMeta]) -> List[str]:
-    """Build the ``incoming:`` block listing subgraph-internal sources.
-
-    Each line: ``  - <source_concept>.<rel_name>``. Self-refs are NOT listed
-    here — they're already conveyed by the outgoing `# recursive` marker.
-
-    Returns an empty list when the concept has no inbound edges from within
-    the rendered subgraph.
-    """
-    if not incoming:
-        return []
-    lines = ["incoming:"]
-    ordered = sorted(
-        incoming, key=lambda e: (e.from_concept, e.relationship_name),
-    )
-    seen: Set[Tuple[str, str]] = set()
-    for e in ordered:
-        key = (e.from_concept, e.relationship_name)
-        if key in seen:
-            continue
-        seen.add(key)
-        lines.append(f"  - {e.from_concept}.{e.relationship_name}")
-    return lines
+    if max_chars and len(desc) > max_chars:
+        cut = desc[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:.")
+        desc = (cut or desc[:max_chars]) + "…"
+    return desc
 
 
 def _format_rel_token(edge: EdgeMeta) -> str:
@@ -737,6 +752,81 @@ class _EdgeAsRel:
     def __init__(self, edge: EdgeMeta):
         self.target_concept = edge.to_concept
         self.is_inverse = edge.is_inverse
+
+
+def question_matches(
+    question: str,
+    ontology: Ontology,
+    *,
+    described: List[str],
+    names_only: List[str],
+) -> Dict[str, str]:
+    """``{concept -> "question matches: ..."}`` for names that resemble words in
+    the question, with identify-concept's matcher and thresholds.
+
+    ``described`` concepts (full and expanded blocks, already fetched) are
+    matched on props, native measures and sub-types; ``names_only`` concepts
+    (the nearby list, never described) on sub-types only. The line is never
+    cut by the cascade, so a matched name survives when its section is hidden.
+    """
+    from ... import config, trigram
+
+    q_tri = trigram.to_trigram_set(question or "")
+    q_padded = trigram.pad_question(question or "")
+    thr = config.identify_concept_context_trigram_threshold
+    floor = config.identify_concept_context_trigram_floor
+
+    def _hit(name: str) -> bool:
+        norm = " ".join(trigram.to_tokens(name))
+        return trigram.matches(norm, trigram.to_trigram_set(name), q_padded, q_tri, thr, floor)
+
+    out: Dict[str, str] = {}
+    for concept in dict.fromkeys([*described, *names_only]):
+        items: List[str] = []
+        if concept in described:
+            try:
+                meta = ontology.get_concept_metadata(concept)
+            except Exception:
+                meta = None
+            if meta is not None:
+                items += [
+                    f"{p} (prop)" for p in sorted(meta.properties)
+                    if p not in _ENTITY_COLS_TO_DROP and _hit(p)
+                ]
+                items += [
+                    f"{m.name} (measure)"
+                    for m in sorted(meta.measures.values(), key=lambda m: m.name)
+                    if not m.scoped_to_relationship and _hit(m.name)
+                ]
+        items += [f"{s} (sub-type)" for s in _sub_concepts(ontology, concept) if _hit(s)]
+        if items:
+            out[concept] = "question matches: " + ", ".join(items)
+    return out
+
+
+def _card_extras(
+    concept: str,
+    ontology: Ontology,
+    concept_rules: Dict[str, str] | None,
+    matches: Dict[str, str] | None = None,
+) -> List[str]:
+    """``sub-types:``, question-match and KB-rule lines for a concept block or a
+    nearby entry.
+
+    Sub-types come from the inheritance lookup and rules from memory, so no
+    describe call is made for the nearby list.
+    """
+    lines: List[str] = []
+    subs = _sub_concepts(ontology, concept)
+    if subs:
+        lines.append(f"sub-types: {', '.join(subs)}")
+    match_line = (matches or {}).get(concept)
+    if match_line:
+        lines.append(match_line)
+    txt = (concept_rules or {}).get(concept)
+    if txt:
+        lines.extend(txt.split("\n"))
+    return lines
 
 
 def _sub_concepts(ontology: Ontology, concept: str) -> List[str]:

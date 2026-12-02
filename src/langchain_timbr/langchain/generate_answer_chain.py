@@ -67,6 +67,9 @@ class GenerateAnswerChain(Chain):
         metadata_context_mode: Optional[str] = config.metadata_context_mode,
         metadata_context_max_tokens: Optional[int] = config.metadata_context_max_tokens,
         enable_ontology_questions: Optional[bool] = config.enable_ontology_questions,
+        answer_max_rows: Optional[int] = None,
+        answer_max_chars: Optional[int] = None,
+        answer_mode: Optional[str] = None,
         **kwargs,
     ):
         """
@@ -101,6 +104,9 @@ class GenerateAnswerChain(Chain):
         :param enable_history: Whether to enable history (default is True).
         :param save_results: Whether to save results in history when enable_history is True (default is False).
         :param conversation_id: Optional conversation ID to associate with this chain's execution for tracking and logging in multi-turn conversations.
+        :param answer_max_rows: Rows of the query result the answer LLM reads (default ANSWER_PROMPT_MAX_ROWS). The caller still gets every row.
+        :param answer_max_chars: Character budget for the query result in the answer prompt (default ANSWER_PROMPT_MAX_CHARS).
+        :param answer_mode: 'full' (default, env TIMBR_ANSWER_MODE) or 'compact' (at most 3 sentences, no reprinting of the result table).
         
 
         ## Example
@@ -179,6 +185,9 @@ class GenerateAnswerChain(Chain):
                 else to_integer(metadata_context_max_tokens)
             )
             self._enable_ontology_questions = to_boolean(agent_options.get("enable_ontology_questions")) if "enable_ontology_questions" in agent_options else to_boolean(enable_ontology_questions)
+            self._answer_max_rows = to_integer(agent_options.get("answer_max_rows")) if "answer_max_rows" in agent_options else (to_integer(answer_max_rows) if answer_max_rows is not None else None)
+            self._answer_max_chars = to_integer(agent_options.get("answer_max_chars")) if "answer_max_chars" in agent_options else (to_integer(answer_max_chars) if answer_max_chars is not None else None)
+            self._answer_mode = agent_options.get("answer_mode") if "answer_mode" in agent_options else answer_mode
         else:
             self._note = note
             self._enable_trace = to_boolean(enable_trace)
@@ -196,6 +205,9 @@ class GenerateAnswerChain(Chain):
             self._metadata_context_mode = metadata_context_mode
             self._metadata_context_max_tokens = to_integer(metadata_context_max_tokens)
             self._enable_ontology_questions = to_boolean(enable_ontology_questions)
+            self._answer_max_rows = to_integer(answer_max_rows) if answer_max_rows is not None else None
+            self._answer_max_chars = to_integer(answer_max_chars) if answer_max_chars is not None else None
+            self._answer_mode = answer_mode
 
         self._enable_logging = self._enable_trace or self._enable_history
         self._conversation_id = conversation_id
@@ -233,6 +245,8 @@ class GenerateAnswerChain(Chain):
             reasoning_steps=to_integer(reasoning_steps) if reasoning_steps is not None else None,
             debug=self._debug,
             enable_trace=enable_trace,
+            # This chain writes the history row; the execute step must not add a second one.
+            enable_sql_history=False,
             conversation_id=conversation_id,
             enable_memory=self._enable_memory,
             memory_window_size=self._memory_window_size,
@@ -262,7 +276,7 @@ class GenerateAnswerChain(Chain):
             "answer", self.usage_metadata_key, "conversation_id", "query_id",
             "rows", "sql", "ontology", "schema", "concept", "error",
             "reasoning_status", "identify_concept_reason", "generate_sql_reason",
-            "execute_timbr_usage_metadata",
+            "execute_timbr_usage_metadata", "is_truncated", "row_limit",
         ]
         return list(dict.fromkeys(self.input_keys + base))
 
@@ -306,6 +320,7 @@ class GenerateAnswerChain(Chain):
             AgentLogContext, new_query_id, _now,
             log_agent_start, log_agent_step, log_agent_history, log_chain_trace,
             determine_status, get_llm_type, get_llm_model, _sum_token_field,
+            kb_examples_used,
         )
         from ..utils.memory import resolve_memory, MemoryContext, MEMORY_DISABLED
 
@@ -386,12 +401,23 @@ class GenerateAnswerChain(Chain):
             if memory_ctx and memory_ctx.is_follow_up:
                 _log_ctx.is_follow_up = True
                 _log_ctx.parent_query_id = memory_ctx.parent_message_id
+            if memory_ctx:
+                _log_ctx.kb_examples = kb_examples_used(memory_ctx) or _log_ctx.kb_examples
 
         identify_concept_reason = _chain_ctx["reasoning"].get("identify_concept_reason") if _chain_ctx.get("reasoning") else None or inputs.get("identify_concept_reason") or execute_result.get("identify_concept_reason")
         generate_sql_reason = _chain_ctx["reasoning"].get("generate_sql_reason") if _chain_ctx.get("reasoning") else None or inputs.get("generate_sql_reason") or execute_result.get("generate_sql_reason")
         # For logging: primary = FIRST reason (never overwritten); answer still uses the final reason above.
         _generate_sql_reasons = (_chain_ctx["reasoning"].get("generate_sql_reasons") if _chain_ctx.get("reasoning") else None) or []
         _primary_generate_sql_reason = _generate_sql_reasons[0]["reason"] if _generate_sql_reasons else generate_sql_reason
+
+        # Query limit (max_limit) vs answer limit: the answer is told when the query hit its limit.
+        row_limit = execute_result.get("row_limit") or inputs.get("row_limit") or self._execute_chain._max_limit
+        if "is_truncated" in execute_result:
+            is_truncated = bool(execute_result.get("is_truncated"))
+        elif inputs.get("is_truncated") is not None:
+            is_truncated = bool(inputs.get("is_truncated"))
+        else:
+            is_truncated = bool(row_limit and rows and len(rows) >= row_limit)
 
         _chain_start = _now()
         _answer_start = _chain_start
@@ -406,6 +432,11 @@ class GenerateAnswerChain(Chain):
             memory_context=memory_ctx,
             identify_concept_reason=identify_concept_reason,
             generate_sql_reason=generate_sql_reason,
+            is_truncated=is_truncated,
+            row_limit=row_limit,
+            answer_max_rows=self._answer_max_rows,
+            answer_max_chars=self._answer_max_chars,
+            answer_mode=self._answer_mode,
         )
 
         answer = res.get("answer", "")
@@ -476,6 +507,8 @@ class GenerateAnswerChain(Chain):
             "rows": rows,
             "sql": sql,
             "answer": answer,
+            "is_truncated": is_truncated,
+            "row_limit": row_limit,
             self.usage_metadata_key: res.get("usage_metadata", {}),
             "conversation_id": conversation_id or (_log_ctx.query_id if _log_ctx else None),
         }
@@ -488,7 +521,8 @@ class GenerateAnswerChain(Chain):
                 status="completed",
                 question=prompt,
                 chain_output={"answer": answer},
-                usage_metadata=usage_metadata,
+                # Memory was resolved here, so its tokens are this row's (history counts them too).
+                usage_metadata={**usage_metadata, **_memory_usage},
                 ontology=execute_result.get("ontology") or _log_ctx.ontology,
                 schema=execute_result.get("schema") or _log_ctx.schema,
                 concept=execute_result.get("concept") or _log_ctx.concept,

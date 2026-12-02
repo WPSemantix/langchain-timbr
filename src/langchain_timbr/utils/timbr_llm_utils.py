@@ -20,7 +20,9 @@ except ImportError:
         return decorator
     _LANGSMITH_AVAILABLE = False
 
-from .general import parse_list, format_results_for_prompt
+from .general import parse_list
+from .answer_input import build_answer_input
+from .error_classes import NON_RETRYABLE, classify_error
 from .timbr_utils import get_datasources, get_tags, get_concepts, get_concept_properties, validate_sql, get_properties_description, get_relationships_description, encrypt_prompt, get_ontology_description, split_relationship_column
 from .prompt_service import (
     get_determine_concept_prompt_template,
@@ -51,6 +53,26 @@ def _append_rules_subblock(text: str, rules_txt: str) -> str:
         return text
     indented = "\n".join("  " + line for line in rules_txt.split("\n"))
     return text + "\n" + indented
+
+# Plan 11 B: appended (never replacing server text) when config.short_reasons is on.
+SHORT_REASON_IDENTIFY = "Keep 'reason' to at most 12 words."
+SHORT_REASON_SQL = "Keep 'reason' to one sentence of at most 25 words."
+
+
+def _append_short_reason(prompt: Any, line: str) -> None:
+    """Append ``line`` to the first message that describes the 'reason' field.
+
+    No-op when the flag is off or no message mentions 'reason' (e.g. a template
+    variant without a reason field), so the prompt is then left untouched.
+    """
+    if not config.short_reasons:
+        return
+    for message in prompt:
+        content = getattr(message, "content", None)
+        if isinstance(content, str) and "'reason'" in content:
+            message.content = content.rstrip("\n") + "\n" + line + "\n"
+            return
+
 
 def _clean_snowflake_prompt(prompt: Any) -> None:
     import re
@@ -91,6 +113,16 @@ def _clean_snowflake_prompt(prompt: Any) -> None:
     prompt[1].content = clean_func(prompt[1].content)  # User message
 
 
+def _invoke_llm(llm: Any, prompt: Any, *args, **kwargs) -> Any:
+    """``llm.invoke``, but keeping the response message (and its token usage) for an
+    ``LlmWrapper``, whose ``invoke`` returns bare text."""
+    # Looked up on the class: a delegating proxy (``_UsageCollectingLLM``) must
+    # keep going through its own ``invoke``, which records the usage.
+    if callable(getattr(type(llm), "invoke_message", None)):
+        return llm.invoke_message(prompt, *args, **kwargs)
+    return llm.invoke(prompt, *args, **kwargs)
+
+
 def _call_llm_with_timeout(llm: LLM, prompt: Any, timeout: int = 120) -> Any:
     """
     Call LLM with timeout to prevent hanging.
@@ -110,7 +142,7 @@ def _call_llm_with_timeout(llm: LLM, prompt: Any, timeout: int = 120) -> Any:
     ctx = contextvars.copy_context()
 
     def _llm_call():
-        return ctx.run(llm.invoke, prompt)
+        return ctx.run(_invoke_llm, llm, prompt)
 
     future = get_llm_executor().submit(_llm_call)
     try:
@@ -414,7 +446,7 @@ class _UsageCollectingLLM:
 
     def invoke(self, *args, **kwargs):
         inner = object.__getattribute__(self, "_inner")
-        response = inner.invoke(*args, **kwargs)
+        response = _invoke_llm(inner, *args, **kwargs)
         try:
             usage = _extract_usage_metadata(response)
             if usage:
@@ -648,6 +680,7 @@ def determine_concept(
         for message in prompt:
             if isinstance(getattr(message, "content", None), str):
                 message.content = message.content.replace("no quotes", "a JSON string, no backtick quotes")
+        _append_short_reason(prompt, SHORT_REASON_IDENTIFY)
 
         apx_token_count = _calculate_token_count(llm, prompt)
         if "snowflake" in llm._llm_type:
@@ -821,7 +854,7 @@ def _partition_static_relationships_by_prefix(
     from ..ontology_context.context_builder.rebuild import (
         compose_rel_description_with_cardinality,
         _lookup_relationship_description,
-        _safe_cardinality_of,
+        path_cardinality_text,
     )
 
     new_dict: dict = {}
@@ -868,7 +901,7 @@ def _partition_static_relationships_by_prefix(
         raw_desc = _lookup_relationship_description(
             ontology, from_concept, rel_name,
         )
-        card = _safe_cardinality_of(ontology, from_concept, rel_name)
+        card = path_cardinality_text(ontology, chain, prefix)
         bucket["description"] = compose_rel_description_with_cardinality(
             raw_desc, card,
         )
@@ -1535,6 +1568,29 @@ def _render_previous_plan(plan: Optional[dict]) -> str:
     )
 
 
+def _planner_priority_columns(selected: Optional[list], column_names, anchor: str) -> set:
+    """Map the planner's ``concept.property`` picks onto technical-context column
+    names: a bare ``property`` on the anchor, or any ``...[concept].property``
+    path column. Picks that match no column (unchecked LLM output) are dropped."""
+    out: set = set()
+    for pick in selected or []:
+        concept, _, prop = str(pick).strip().rpartition(".")
+        if not concept or not prop:
+            continue
+        suffix = f"[{concept}].{prop}"
+        for name in column_names:
+            if (concept == anchor and name == prop) or name.endswith(suffix):
+                out.add(name)
+    return out
+
+
+def _render_anchor_reason(anchor: str, reason: Optional[str]) -> str:
+    """Planner note block with the concept-identification step's reason for the anchor."""
+    if not reason or not reason.strip():
+        return ""
+    return f"\n\n**Why the anchor concept `{anchor}` was selected:**\n{reason.strip()}"
+
+
 def _apply_dynamic_metadata_context(
     *,
     mode: str,
@@ -1565,6 +1621,9 @@ def _apply_dynamic_metadata_context(
     # Shown to the planner so a re-plan re-validates that choice against the
     # feedback in ``note`` instead of starting from nothing.
     previous_plan: Optional[dict] = None,
+    # Why concept identification chose ``anchor``. Shown to the planner, which
+    # otherwise sees only the anchor's name.
+    identify_concept_reason: Optional[str] = None,
     # Receives the plan this call ended on: ``anchor``, ``relationships`` (the
     # path prefixes kept) and ``rule_concepts`` (concepts whose KB rules the
     # rendered strings carry).
@@ -1606,19 +1665,27 @@ def _apply_dynamic_metadata_context(
     # call. The cache is automatically invalidated by Ontology when version_id
     # changes.
     ontology = get_shared_ontology(conn_params)
-    planner_note = (note or "") + _render_previous_plan(previous_plan)
+    planner_note = (
+        (note or "")
+        + _render_anchor_reason(anchor, identify_concept_reason)
+        + _render_previous_plan(previous_plan)
+    )
+    # The identify reason is free LLM text, reworded on every call; hashing it
+    # made the cache miss on every repeat. The anchor it explains is already
+    # in the key.
+    cache_note = (note or "") + _render_previous_plan(previous_plan)
     cache_key = (
-        "dynamic_rebuild_v1",
+        "dynamic_rebuild_v2",
         question,
         anchor,
         graph_depth,
         cfg.mode,
-        # Everything else the planner reads. Without the note, a reasoning
-        # regeneration (whose note carries the evaluator's feedback) and a
-        # follow-up with different conversation memory were both served the
-        # first plan; without the rules, a KB edit was ignored until the
-        # ontology version moved.
-        hashlib.sha1(planner_note.encode("utf-8")).hexdigest(),
+        # Everything else the planner reads, except the identify reason (see
+        # above). Without the note, a reasoning regeneration (whose note
+        # carries the evaluator's feedback) and a follow-up with different
+        # conversation memory were both served the first plan; without the
+        # rules, a KB edit was ignored until the ontology version moved.
+        hashlib.sha1(cache_note.encode("utf-8")).hexdigest(),
         _rules_fingerprint(rules),
         # Bind the cache to the static strings so a different pre-state never
         # serves a stale rebuilt output. Hashing the lengths is enough — the
@@ -1762,9 +1829,14 @@ def _apply_dynamic_metadata_context(
                 # effective anchor, which a reanchor may have swapped (it equals
                 # ``anchor`` when it did not). Relationship columns in the same
                 # batch resolve via their prefix regardless.
+                priority = _planner_priority_columns(
+                    (getattr(result, "stats", None) or {}).get("planner_selected_properties"),
+                    missing, effective_anchor_for_rebuild,
+                )
                 extra = tc_topup(
                     [{"name": n, "type": t} for n, t in missing.items()],
                     bound_concept=effective_anchor_for_rebuild,
+                    **({"priority_columns": priority} if priority else {}),
                 )
                 if extra:
                     tc_annotations = {**(tc_annotations or {}), **extra}
@@ -2020,6 +2092,8 @@ def _build_sql_generation_context(
     # generated from. A regeneration hands it back so the dynamic planner
     # re-validates that selection instead of re-planning blind.
     previous_plan: Optional[dict] = None,
+    # Concept identification's reason for ``concept``; passed to the dynamic planner.
+    identify_concept_reason: Optional[str] = None,
 ) -> dict:
     """
     Prepare the complete SQL generation context by gathering all necessary metadata.
@@ -2129,7 +2203,7 @@ def _build_sql_generation_context(
                 exclude_properties=exclude_properties or [],
             )
 
-            def tc_topup(topup_columns, bound_concept=None):
+            def tc_topup(topup_columns, bound_concept=None, priority_columns=None):
                 """Run a targeted TC pass for newly-revealed columns and return
                 their annotations. Reuses the configured mode (so matched-value
                 ranking is preserved), at the cost of a second candidate
@@ -2150,6 +2224,7 @@ def _build_sql_generation_context(
                     conn_params=conn_params,
                     config=tc_config,
                     llm=_tc_llm,
+                    priority_columns=priority_columns,
                 )
                 if duration_sink is not None:
                     duration_sink["technical_context"] = duration_sink.get("technical_context", 0) + int(
@@ -2274,6 +2349,7 @@ def _build_sql_generation_context(
                 ),
                 status_sink=status_sink,
                 previous_plan=previous_plan,
+                identify_concept_reason=identify_concept_reason,
                 plan_sink=_metadata_plan,
             )
             if duration_sink is not None:
@@ -2349,6 +2425,16 @@ def _build_sql_generation_context(
         for _text in (concept_description, columns_str, measures_str)
     ):
         concept_description += f"- {KB_RULES_DIRECTIVE}\n"
+    # Plan 03 B: the table's own key, said once and only when a fan-out path
+    # is shown, so COUNT(DISTINCT <key>) at the table's grain needs no guess.
+    if config.fanout_tags and "; key: `" in measures_str:
+        try:
+            from ..ontology_context.ontology.shared import get_shared_ontology
+            _pks = sorted(get_shared_ontology(conn_params).pks_of(concept))
+            if _pks:
+                concept_description += f"- Key: {', '.join(f'`{_pk}`' for _pk in _pks)}\n"
+        except Exception:
+            pass
     concept_tags =concept_metadata.get('tags') if concept_metadata and concept_metadata.get('tags') else ""
     
     cur_date = datetime.now().strftime("%Y-%m-%d")
@@ -2414,6 +2500,7 @@ def _generate_sql_with_llm(
         max_limit=current_context['max_limit'],
         note=note,
     )
+    _append_short_reason(prompt, SHORT_REASON_SQL)
 
     apx_token_count = _calculate_token_count(llm, prompt)
     if hasattr(llm, "_llm_type") and "snowflake" in llm._llm_type:
@@ -2482,6 +2569,7 @@ def handle_generate_sql_reasoning(
     # The context ``sql_query`` was generated from. Gives the evaluator the same
     # KB rules the generator saw, and the re-plan the selection to re-validate.
     current_context: Optional[dict] = None,
+    identify_concept_reason: Optional[str] = None,
 ) -> tuple[str, str, int, str]:
     """Evaluate the generated SQL and regenerate it while the evaluator objects.
 
@@ -2575,6 +2663,7 @@ def handle_generate_sql_reasoning(
                 duration_sink=duration_sink,
                 status_sink=_context_status,
                 previous_plan=(current_context or {}).get('metadata_plan'),
+                identify_concept_reason=identify_concept_reason,
             )
             # The per-step dict drives the control flow below; the caller's sink collects
             # what happened, first occurrence winning.
@@ -2614,7 +2703,9 @@ def handle_generate_sql_reasoning(
 
             reasoned_sql = regen_result['sql']
             sql_reason = regen_result['generate_sql_reason']
-            reasoning_status = "correct"
+            # Rewritten after the evaluator objected; only a further evaluation step
+            # (the next iteration) can confirm it.
+            reasoning_status = "revised"
             error = regen_result['error']
 
             if generate_sql_reasons is not None and sql_reason:
@@ -2695,7 +2786,8 @@ def handle_validate_generate_sql(
     # does not pay for the template round-trip.
     validate_regen_prompt = None
 
-    while validation_attempt < retries and not is_sql_valid:
+    # A permission denial or unreachable server fails whatever SQL is written: no regeneration.
+    while validation_attempt < retries and not is_sql_valid and classify_error(error) not in NON_RETRYABLE:
         validation_attempt += 1
         if validation_errors is not None:
             validation_errors.append(error)
@@ -2741,6 +2833,85 @@ def handle_validate_generate_sql(
             duration_sink["validate_sql"] = duration_sink.get("validate_sql", 0) + int((_vtime.monotonic() - _v_start) * 1000)
 
     return is_sql_valid, error, sql_query
+
+
+# What a retry returns when no SQL change can fix the error it was shown.
+CANNOT_FIX = "CANNOT_FIX"
+
+
+def repair_sql(
+    question: str,
+    llm: LLM,
+    conn_params: dict,
+    current_context: dict,
+    note: str,
+    retry_note: str,
+    validate: bool,
+    validate_retries: int,
+    timeout: Optional[int] = None,
+    debug: bool = False,
+    memory_context=None,
+) -> dict:
+    """Fix SQL that ran empty or failed, with ONE generation from the saved context.
+
+    ``current_context`` / ``note`` are what the failing SQL was generated from
+    (``generate_sql`` returns them as ``generation_context`` / ``generation_note``),
+    so nothing is rebuilt: no concept identification, planner, technical context
+    or reasoning pass. ``retry_note`` says what went wrong.
+
+    Returns ``sql``, ``is_sql_valid``, ``error``, ``error_class``, ``cannot_fix``
+    (the model answered CANNOT_FIX; ``sql`` is None) and ``usage_metadata``.
+    """
+    if timeout is None:
+        timeout = config.llm_timeout
+    usage_metadata: dict = {}
+    full_note = (note or "") + retry_note
+    result = _generate_sql_with_llm(
+        question=question,
+        llm=llm,
+        generate_sql_prompt=get_generate_sql_prompt_template(conn_params, after_validate=True),
+        current_context=current_context,
+        note=full_note,
+        timeout=timeout,
+        debug=debug,
+        memory_context=memory_context,
+    )
+    usage_metadata["generate_sql_retry"] = {
+        "approximate": result['apx_token_count'],
+        **result['usage_metadata'],
+    }
+    sql_query = result['sql']
+    if sql_query.strip().rstrip(";").strip().upper() == CANNOT_FIX:
+        return {"sql": None, "is_sql_valid": False, "error": None, "error_class": None,
+                "cannot_fix": True, "usage_metadata": usage_metadata}
+
+    is_sql_valid, error = True, None
+    _validation_errors: list = []
+    if validate:
+        is_sql_valid, error, sql_query = handle_validate_generate_sql(
+            sql_query=sql_query,
+            question=question,
+            llm=llm,
+            conn_params=conn_params,
+            current_context=current_context,
+            retries=validate_retries,
+            timeout=timeout,
+            debug=debug,
+            usage_metadata=usage_metadata,
+            note=full_note,
+            memory_context=memory_context,
+            validation_errors=_validation_errors,
+        )
+    return {
+        "sql": sql_query,
+        "is_sql_valid": is_sql_valid,
+        "error": error if not is_sql_valid else None,
+        "error_class": classify_error(error) if not is_sql_valid else None,
+        "cannot_fix": False,
+        "usage_metadata": usage_metadata,
+        "validation_retry_count": len(_validation_errors),
+    }
+
 
 def _with_technical_context_scope(func):
     """Open a technical-context memo scope for one SQL-generation call.
@@ -2800,7 +2971,8 @@ def generate_sql(
     ) -> dict[str, str]:
     usage_metadata = {}
     concept_metadata = None
-    reasoning_status = 'correct'
+    # Only the reasoning pass sets a status; without it nothing assessed the SQL.
+    reasoning_status = None
     reasoning_duration = 0
 
     # Use config default timeout if none provided
@@ -2905,6 +3077,8 @@ def generate_sql(
         else technical_context_max_tokens
     )
     is_sql_valid = True  # Assume valid by default; set to False only if validation fails
+    # Errors behind each validation regeneration; their count is the run's retry_count.
+    _validation_errors: list = []
     error = ''
 
     try:
@@ -2937,6 +3111,7 @@ def generate_sql(
             usage_sink=usage_metadata,
             duration_sink=_ctx_builder_durations,
             status_sink=_ctx_builder_status,
+            identify_concept_reason=identify_concept_reason,
         )
         result = _generate_sql_with_llm(
             question=question,
@@ -3009,12 +3184,12 @@ def generate_sql(
                 memory_context=memory_context,
                 rules=rules,
                 current_context=sql_gen_context,
+                identify_concept_reason=identify_concept_reason,
             )
 
         if should_validate_sql or enable_reasoning:
             # Validate & regenerate only once if reasoning enabled and validation is disabled
             validate_retries = 1 if not should_validate_sql else retries
-            _validation_errors: list = []
             is_sql_valid, error, sql_query = handle_validate_generate_sql(
                 sql_query=sql_query,
                 question=question,
@@ -3050,6 +3225,7 @@ def generate_sql(
         "concept": concept,
         "schema": schema,
         "error": error if not is_sql_valid else None,
+        "error_class": classify_error(error) if not is_sql_valid else None,
         "is_sql_valid": is_sql_valid if should_validate_sql else None,
         "identify_concept_reason": identify_concept_reason,
         "generate_sql_reason": generate_sql_reason,
@@ -3063,8 +3239,42 @@ def generate_sql(
         "validate_sql_duration": _ctx_builder_durations.get("validate_sql", 0),
         "usage_metadata": usage_metadata,
         "ontology": conn_params.get('ontology'),
-        "conn_params": conn_params
+        "conn_params": conn_params,
+        # What the returned SQL was generated from, so a retry after execution
+        # (repair_sql) can regenerate without rebuilding any of it.
+        "generation_context": _reasoning_context.get("current_context") or sql_gen_context,
+        "generation_note": _reasoning_context.get("note", note),
+        "validation_retry_count": len(_validation_errors),
     }
+
+
+# Plan 11 C: answer_mode='compact' appends this to the answer system message.
+COMPACT_ANSWER_INSTRUCTION = (
+    "Answer in at most 3 short sentences. The full result rows are displayed to the user as a table "
+    "separately: do NOT reprint the table and do NOT list every row. Quote only figures that appear in "
+    "the results (row count, top item and its value); do not compute new sums or differences. Add any "
+    "important caveat (empty result, missing data, assumptions)."
+)
+_ANSWER_MODES = ("full", "compact")
+
+
+def _resolve_answer_mode(answer_mode: Optional[str]) -> str:
+    mode = (answer_mode if answer_mode is not None else config.answer_mode) or "full"
+    mode = str(mode).strip().lower()
+    if mode not in _ANSWER_MODES:
+        import logging
+        logging.getLogger(__name__).warning("Unknown answer_mode %r; using 'full'.", mode)
+        return "full"
+    return mode
+
+
+def _append_to_system_message(prompt: Any, line: str) -> None:
+    """Append ``line`` to the system message (the last message when there is none)."""
+    target = next((m for m in prompt if getattr(m, "type", None) == "system"), None)
+    if target is None and prompt:
+        target = prompt[-1]
+    if target is not None and isinstance(getattr(target, "content", None), str):
+        target.content = target.content.rstrip("\n") + "\n\n" + line + "\n"
 
 
 @ls_traceable(name="generate_answer")
@@ -3079,13 +3289,28 @@ def answer_question(
     debug: Optional[bool] = False,
     memory_context=None,
     identify_concept_reason: Optional[str] = None,
-    generate_sql_reason: Optional[str] = None
+    generate_sql_reason: Optional[str] = None,
+    is_truncated: bool = False,
+    row_limit: Optional[int] = None,
+    answer_max_rows: Optional[int] = None,
+    answer_max_chars: Optional[int] = None,
+    answer_mode: Optional[str] = None,
 ) -> dict[str, Any]:
     # Use config default timeout if none provided
     if timeout is None:
         timeout = config.llm_timeout
 
     qa_prompt = get_qa_prompt_template(conn_params)
+
+    # Bounded answer input; limit/sample notes and statistics only when they apply.
+    formatted_rows, result_statistics = build_answer_input(
+        results,
+        sql=sql,
+        is_truncated=is_truncated,
+        row_limit=row_limit,
+        max_rows=answer_max_rows,
+        max_chars=answer_max_chars,
+    )
 
     # Build additional_context with optional memory
     additional_context = f"SQL QUERY:\n{sql}\n\n" if sql else ""
@@ -3096,6 +3321,9 @@ def answer_question(
     if generate_sql_reason:
         additional_context += f"Generate SQL Reasoning:\n{generate_sql_reason}\n\n"
 
+    if result_statistics:
+        additional_context += f"{result_statistics}\n\n"
+
     if memory_context is not None:
         from .memory import format_memory_note_for_answer
         memory_note = format_memory_note_for_answer(memory_context)
@@ -3104,10 +3332,12 @@ def answer_question(
 
     prompt = qa_prompt.format_messages(
         question=apply_memory_question_expansion(question, memory_context),
-        formatted_rows=format_results_for_prompt(results),
+        formatted_rows=formatted_rows,
         additional_context=additional_context,
         note=note,
     )
+    if _resolve_answer_mode(answer_mode) == "compact":
+        _append_to_system_message(prompt, COMPACT_ANSWER_INSTRUCTION)
     
     apx_token_count = _calculate_token_count(llm, prompt)
 

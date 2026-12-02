@@ -93,13 +93,14 @@ class TimbrOntologyClient:
           - ``primary_keys``: comma-separated PK property names. Blank for a
             concept that inherits its PK rather than declaring one, so callers
             resolve it through ``inheritance`` (see ``Ontology.pks_of``).
+          - ``description``: the concept's description (may be blank).
 
         Used by the concept-centric serializer to emit the INHERITANCE section,
         and by cardinality derivation — which is why ``primary_keys`` rides
         along here instead of costing a describe per concept.
         """
         sql = (
-            "SELECT concept, inheritance, primary_keys "
+            "SELECT concept, inheritance, primary_keys, description "
             "FROM `timbr`.`sys_ontology`"
         )
         return run_query(sql, self._metadata_conn_params())
