@@ -9,6 +9,8 @@ from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_llm_utils import answer_question, _wrap_llm_usage
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
+from ..utils import run_control
+from ..utils.run_details import history_sql_reason, merge_breakdown
 
 from .execute_timbr_query_chain import ExecuteTimbrQueryChain
 
@@ -358,6 +360,7 @@ class GenerateAnswerChain(Chain):
         if _chain_ctx.get("memory") is None and (self._enable_memory or config.enable_knowledge_base):
             import time as _mem_time
             _mem_start = _mem_time.monotonic()
+            _memory_timings = {}
             _chain_ctx["memory"] = resolve_memory(
                 llm=_wrap_llm_usage(self._llm, _memory_usage, "memory_context"),
                 conn_params=self._get_conn_params(),
@@ -368,8 +371,10 @@ class GenerateAnswerChain(Chain):
                 concept_names=self._concepts_list if hasattr(self, '_concepts_list') else None,
                 agent=self._agent,
                 ontology=self._ontology,
+                timings=_memory_timings,
             )
             _chain_ctx["duration"]["memory_context"] = int((_mem_time.monotonic() - _mem_start) * 1000)
+            merge_breakdown(_chain_ctx.setdefault("duration_breakdown", {}), {"memory": _memory_timings})
         memory_ctx = _chain_ctx.get("memory")
         memory_ctx = memory_ctx if isinstance(memory_ctx, MemoryContext) else None
 
@@ -419,6 +424,7 @@ class GenerateAnswerChain(Chain):
         else:
             is_truncated = bool(row_limit and rows and len(rows) >= row_limit)
 
+        run_control.checkpoint("generate_answer")
         _chain_start = _now()
         _answer_start = _chain_start
         res = answer_question(
@@ -486,7 +492,7 @@ class GenerateAnswerChain(Chain):
                 llm_type=get_llm_type(self._llm),
                 llm_model=get_llm_model(self._llm),
                 identify_concept_reason=identify_concept_reason,
-                generate_sql_reason=_primary_generate_sql_reason,
+                generate_sql_reason=history_sql_reason(_chain_ctx.get("reasoning")) or _primary_generate_sql_reason,
                 generate_sql_reasons=_generate_sql_reasons or None,
                 identify_concept_chain_duration=_chain_ctx["duration"].get("IdentifyTimbrConceptChain"),
                 generate_sql_chain_duration=_chain_ctx["duration"].get("GenerateTimbrSqlChain"),

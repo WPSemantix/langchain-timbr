@@ -9,7 +9,7 @@ output schema (Step 1).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 try:
     from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -102,6 +102,9 @@ if _PYDANTIC_AVAILABLE:
         selected_measures: list[str] = Field(default_factory=list)
         selected_paths: list[SelectedPath] = Field(default_factory=list)
         transitivity_overrides: list[TransitivityOverride] = Field(default_factory=list)
+        # "<condition> -> <path_id>" strings. Informational (read only by the
+        # plan summary); typed Any so a malformed value never fails the parse.
+        conditions: Any = None
 
         # expand_to payload — used only when action == "expand_to". Lists
         # ## REACHABLE band concepts the planner needs promoted to detail.
@@ -158,5 +161,6 @@ else:  # pragma: no cover
         selected_measures: list = field(default_factory=list)
         selected_paths: list = field(default_factory=list)
         transitivity_overrides: list = field(default_factory=list)
+        conditions: Any = None
         expand_to: list = field(default_factory=list)
         reanchor_to: Optional[str] = None

@@ -135,7 +135,8 @@ class GenerateResponseNode:
 
         chain_context = state.get("chain_context", None)
         return self.chain.invoke({"prompt": prompt, "rows": rows, "sql": sql, "conversation_id": conversation_id, "chain_context": chain_context,
-                                  "is_truncated": state.get("is_truncated"), "row_limit": state.get("row_limit")})
+                                  "is_truncated": state.get("is_truncated"), "row_limit": state.get("row_limit"),
+                                  "run_handle": state.get("run_handle", None)})
 
 
     def __call__(self, state: dict) -> dict:

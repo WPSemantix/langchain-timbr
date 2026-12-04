@@ -10,6 +10,7 @@ from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_llm_utils import determine_concept
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
+from ..utils import run_control
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +275,8 @@ class IdentifyTimbrConceptChain(Chain):
                 rules=kb_rules,
             )
         except Exception as exc:
+            if run_control.is_cancelled():
+                raise  # recorded as cancelled by the base Chain
             error = str(exc)
             logger.error("IdentifyTimbrConceptChain determine_concept failed: %s", error)
             if _log_ctx:

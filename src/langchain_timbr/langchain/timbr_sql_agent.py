@@ -13,6 +13,7 @@ from .execute_timbr_query_chain import ExecuteTimbrQueryChain
 from .generate_answer_chain import GenerateAnswerChain
 from .. import config
 from ..utils.timbr_utils import build_server_url
+from ..utils import run_control
 
 class TimbrSqlAgent(Runnable):
     def __init__(
@@ -347,12 +348,26 @@ class TimbrSqlAgent(Runnable):
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Run the agent and return results."""
-        if _LANGSMITH_AVAILABLE:
-            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+        run_token = self._bind_run_handle(input)
+        result = None
+        try:
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                    result = self._invoke_impl(input)
+                    rt.end(outputs=result)
+            else:
                 result = self._invoke_impl(input)
-                rt.end(outputs=result)
-                return result
-        return self._invoke_impl(input)
+            return result
+        finally:
+            run_control.unbind(run_token, (result or {}).get("error"))
+
+    @staticmethod
+    def _bind_run_handle(input) -> Any:
+        """Bind the caller's ``run_handle`` (if any) for this run; see utils/run_control."""
+        run_token = run_control.bind(input.get("run_handle") if isinstance(input, dict) else None)
+        if run_token is not None:
+            run_control.emit("started")
+        return run_token
 
     def _invoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input
@@ -380,18 +395,25 @@ class TimbrSqlAgent(Runnable):
             return self._build_result(result, _conversation_id, _log_ctx, _delegated_ctx)
         except Exception as e:
             self._close_log_on_error(e, _log_ctx, _delegated_ctx)
-            return self._get_error_response(str(e), _conversation_id)
+            error_msg = run_control.CANCELLED_ERROR if run_control.is_cancelled() else str(e)
+            return self._get_error_response(error_msg, _conversation_id)
 
     async def ainvoke(
         self, input: dict, config=None, **kwargs: Any
     ) -> dict:
         """Async version of invoke."""
-        if _LANGSMITH_AVAILABLE:
-            with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+        run_token = self._bind_run_handle(input)
+        result = None
+        try:
+            if _LANGSMITH_AVAILABLE:
+                with ls_trace(name="TimbrSqlAgent", run_type="chain", inputs={"input": input}) as rt:
+                    result = await self._ainvoke_impl(input)
+                    rt.end(outputs=result)
+            else:
                 result = await self._ainvoke_impl(input)
-                rt.end(outputs=result)
-                return result
-        return await self._ainvoke_impl(input)
+            return result
+        finally:
+            run_control.unbind(run_token, (result or {}).get("error"))
 
     async def _ainvoke_impl(self, input: dict) -> dict:
         user_input = input.get("input", "") if isinstance(input, dict) else input
@@ -423,7 +445,8 @@ class TimbrSqlAgent(Runnable):
             return self._build_result(result, _conversation_id, _log_ctx, _delegated_ctx)
         except Exception as e:
             self._close_log_on_error(e, _log_ctx, _delegated_ctx)
-            return self._get_error_response(str(e), _conversation_id)
+            error_msg = run_control.CANCELLED_ERROR if run_control.is_cancelled() else str(e)
+            return self._get_error_response(error_msg, _conversation_id)
 
 
 def create_timbr_sql_agent(

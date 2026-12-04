@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional
 import requests
 
 from ..config import log_flush_timeout, log_post_timeout, log_queue_size
+from . import run_control
+from .run_control import CANCELLED_ERROR
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,12 @@ class AgentLogContext:
 
 
 def new_query_id() -> str:
-    return str(uuid6.uuid7())
+    query_id = str(uuid6.uuid7())
+    # The outermost run creates its id first; nested chains reuse it or log under their own.
+    handle = run_control.current()
+    if handle is not None and handle.query_id is None:
+        handle.query_id = query_id
+    return query_id
 
 
 def new_trace_id() -> str:
@@ -339,14 +346,23 @@ def log_chain_trace(
     usage_metadata: Optional[dict] = None,
     retry_attempt: int = 0,
     additional_options: Optional[str] = "{}",
+    duration_ms: Optional[int] = None,
 ) -> None:
-    """POST a single chain step row to sys_agents_chain_trace_log. No-op when trace is disabled."""
+    """POST a single chain step row to sys_agents_chain_trace_log. No-op when trace is disabled.
+
+    ``duration_ms`` (optional) is the step's measured duration; the row then ends
+    at ``start_time + duration_ms`` rather than now (a sub-step logged after it ran).
+    """
     if not ctx.enable_trace:
         return
 
     ctx.trace_sequence += 1
-    end_time = _now()
-    duration_ms = int((end_time - start_time).total_seconds() * 1000)
+    if duration_ms is None:
+        end_time = _now()
+        duration_ms = int((end_time - start_time).total_seconds() * 1000)
+    else:
+        from datetime import timedelta
+        end_time = start_time + timedelta(milliseconds=duration_ms)
     meta = usage_metadata or {}
 
     payload = _clean({
@@ -380,6 +396,8 @@ def log_chain_trace(
 
 def determine_status(rows: Optional[list], error: Optional[str]) -> str:
     """Map execution outcome to a status string for sys_agents_history."""
+    if error and CANCELLED_ERROR.lower() in str(error).lower():
+        return "cancelled"
     if error and "timed out" in str(error).lower():
         return "timeout"
     if error:

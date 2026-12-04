@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import re
+import time as _time_mod
 from functools import wraps
 
 try:
@@ -32,6 +33,8 @@ from .prompt_service import (
 )
 from .memory import apply_memory_question_expansion
 from .llm_executor import get_llm_executor
+from . import run_control
+from .run_details import add_breakdown, add_ms
 from ..kbclient import RuleSet, render_object_rules
 from .. import config
 from .. import ontology_metadata
@@ -1631,6 +1634,8 @@ def _apply_dynamic_metadata_context(
     # path prefixes kept) and ``rule_concepts`` (concepts whose KB rules the
     # rendered strings carry).
     plan_sink: Optional[dict] = None,
+    # Receives the metadata builder's sub-step timings (``breakdown.metadata``).
+    duration_sink: Optional[dict] = None,
 ) -> tuple[str, str, str, str | None]:
     """Decide static vs dynamic and return possibly-rebuilt context strings.
 
@@ -1703,6 +1708,9 @@ def _apply_dynamic_metadata_context(
         if len(cached) == 5:
             if plan_sink is not None:
                 plan_sink.update(cached[4])
+            if status_sink is not None:
+                status_sink["build_path_reason"] = cached[4].get("build_path_reason")
+            add_breakdown(duration_sink, "metadata", {"resolved_by": "cache"})
             return cached[:4]  # type: ignore[return-value]
         # Cache entry shape evolved (Part 3): older entries are 3-tuples;
         # newer ones are 4-tuples that include effective_anchor.
@@ -1746,6 +1754,15 @@ def _apply_dynamic_metadata_context(
     # depth-1 gate near the end). The only static path left is the call-site
     # crash guard for an unexpected Python exception.
     resolved_by = (result.stats or {}).get("resolved_by")
+    if status_sink is not None:
+        status_sink["build_path_reason"] = (result.stats or {}).get("build_path_reason") or None
+    _mstats = result.stats or {}
+    add_breakdown(duration_sink, "metadata", {
+        "prefilter": _mstats.get("prefilter_latency_ms"),
+        "planner": _mstats.get("planner_ms"),
+        "planner_rounds": _mstats.get("planner_rounds"),
+        "resolved_by": resolved_by,
+    })
     if result.error:
         _log.warning(
             "Dynamic metadata-context pipeline error (%r); emitting lean "
@@ -2011,6 +2028,7 @@ def _apply_dynamic_metadata_context(
         "rule_concepts": _rule_concepts_in_context(
             rules, effective_anchor_for_rebuild, joined, ontology,
         ),
+        "build_path_reason": (result.stats or {}).get("build_path_reason") or None,
     }
 
     # A pipeline failure is never cached. Its lean anchor-only strings are keyed
@@ -2219,6 +2237,7 @@ def _build_sql_generation_context(
                 regardless of the bound concept, so a mixed batch is safe."""
                 import time as _time
                 _topup_start = _time.monotonic()
+                _topup_timings: dict = {}
                 r = build_technical_context(
                     question=question,
                     columns=topup_columns,
@@ -2228,11 +2247,13 @@ def _build_sql_generation_context(
                     config=tc_config,
                     llm=_tc_llm,
                     priority_columns=priority_columns,
+                    timings=_topup_timings,
                 )
+                _topup_ms = int((_time.monotonic() - _topup_start) * 1000)
                 if duration_sink is not None:
-                    duration_sink["technical_context"] = duration_sink.get("technical_context", 0) + int(
-                        (_time.monotonic() - _topup_start) * 1000
-                    )
+                    duration_sink["technical_context"] = duration_sink.get("technical_context", 0) + _topup_ms
+                    # Runs inside the metadata builder: "topup" lets the trace count it once.
+                    add_breakdown(duration_sink, "technical", {**_topup_timings, "topup": _topup_ms})
                 return dict(r.column_annotations or {})
 
             def _run_static_tc():
@@ -2251,6 +2272,7 @@ def _build_sql_generation_context(
                 }
                 import time as _time
                 _tc_start = _time.monotonic()
+                _tc_timings: dict = {}
                 tc_result = build_technical_context(
                     question=question,
                     columns=tc_columns,
@@ -2259,11 +2281,13 @@ def _build_sql_generation_context(
                     conn_params=conn_params,
                     config=tc_config,
                     llm=_tc_llm,
+                    timings=_tc_timings,
                 )
                 if duration_sink is not None:
                     duration_sink["technical_context"] = duration_sink.get("technical_context", 0) + int(
                         (_time.monotonic() - _tc_start) * 1000
                     )
+                    add_breakdown(duration_sink, "technical", _tc_timings)
                 tc_annotations = dict(tc_result.column_annotations or {})
                 for c in all_col_dicts:
                     name = c.get('name') or c.get('col_name', '')
@@ -2354,6 +2378,7 @@ def _build_sql_generation_context(
                 previous_plan=previous_plan,
                 identify_concept_reason=identify_concept_reason,
                 plan_sink=_metadata_plan,
+                duration_sink=duration_sink,
             )
             if duration_sink is not None:
                 duration_sink["metadata_context"] = duration_sink.get("metadata_context", 0) + int(
@@ -2597,6 +2622,8 @@ def handle_generate_sql_reasoning(
     reasoning_status = "correct"
     _reasoning_start = _time.monotonic()
     for step in range(reasoning_steps):
+        # Outside the try: the loop swallows step failures, a cancel must not be.
+        run_control.checkpoint(f"reasoning_step_{step + 1}", _event_detail(generate_sql_reason=sql_reason))
         try:
             # Step 1: Evaluate the current SQL.
             # `note` already carries the conversation-memory block (merged in
@@ -2628,6 +2655,9 @@ def handle_generate_sql_reasoning(
             confirmed = reasoning_status == "correct"
 
             if confirmed:
+                # Why the SQL stands as is: kept for explainability (history "Self-review").
+                if generate_sql_reasons is not None and evaluator_reasoning:
+                    generate_sql_reasons.append({"step": f"generate_sql_reasoning_step_{step + 1}", "reason": evaluator_reasoning})
                 break
 
             # Step 2: Regenerate SQL with feedback
@@ -2791,6 +2821,7 @@ def handle_validate_generate_sql(
 
     # A permission denial or unreachable server fails whatever SQL is written: no regeneration.
     while validation_attempt < retries and not is_sql_valid and classify_error(error) not in NON_RETRYABLE:
+        run_control.checkpoint()
         validation_attempt += 1
         if validation_errors is not None:
             validation_errors.append(error)
@@ -2801,6 +2832,7 @@ def handle_validate_generate_sql(
                 conn_params, after_validate=True
             )
 
+        _regen_start = _time_mod.monotonic()
         regen_result = _generate_sql_with_llm(
             question=question,
             llm=llm,
@@ -2811,6 +2843,7 @@ def handle_validate_generate_sql(
             debug=debug,
             memory_context=memory_context,
         )
+        add_ms(duration_sink, "sql_llm", (_time_mod.monotonic() - _regen_start) * 1000)
 
         regen_error = regen_result['error']
         sql_query = regen_result['sql']
@@ -2869,7 +2902,9 @@ def repair_sql(
     if timeout is None:
         timeout = config.llm_timeout
     usage_metadata: dict = {}
+    durations: dict = {}
     full_note = (note or "") + retry_note
+    _repair_start = _time_mod.monotonic()
     result = _generate_sql_with_llm(
         question=question,
         llm=llm,
@@ -2880,6 +2915,7 @@ def repair_sql(
         debug=debug,
         memory_context=memory_context,
     )
+    add_ms(durations, "sql_llm", (_time_mod.monotonic() - _repair_start) * 1000)
     usage_metadata["generate_sql_retry"] = {
         "approximate": result['apx_token_count'],
         **result['usage_metadata'],
@@ -2887,7 +2923,7 @@ def repair_sql(
     sql_query = result['sql']
     if sql_query.strip().rstrip(";").strip().upper() == CANNOT_FIX:
         return {"sql": None, "is_sql_valid": False, "error": None, "error_class": None,
-                "cannot_fix": True, "usage_metadata": usage_metadata}
+                "cannot_fix": True, "usage_metadata": usage_metadata, "durations": durations}
 
     is_sql_valid, error = True, None
     _validation_errors: list = []
@@ -2905,6 +2941,7 @@ def repair_sql(
             note=full_note,
             memory_context=memory_context,
             validation_errors=_validation_errors,
+            duration_sink=durations,
         )
     return {
         "sql": sql_query,
@@ -2914,6 +2951,8 @@ def repair_sql(
         "cannot_fix": False,
         "usage_metadata": usage_metadata,
         "validation_retry_count": len(_validation_errors),
+        # ``sql_llm`` / ``validate_sql`` ms spent by this repair, for the chain's timings.
+        "durations": durations,
     }
 
 
@@ -2936,6 +2975,17 @@ def _with_technical_context_scope(func):
         with technical_context_scope():
             return func(*args, **kwargs)
     return wrapper
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def _event_detail(**values) -> Optional[dict]:
+    """Status-event detail with the empty values left out (None when nothing is left)."""
+    detail = {k: v for k, v in values.items() if v}
+    return detail or None
 
 
 @ls_traceable(name="generate_sql")
@@ -3007,6 +3057,7 @@ def generate_sql(
     elif concept and concept != "" and schema == "vtimbr":
         views_list = [concept]
 
+    run_control.checkpoint("identify_concept")
     determine_concept_res = determine_concept(
         question=question,
         llm=llm,
@@ -3086,7 +3137,11 @@ def generate_sql(
     _validation_errors: list = []
     error = ''
 
+    # When each step first started, so the trace rows show real start times.
+    _step_started_at: dict = {}
     try:
+        run_control.checkpoint("build_context", _event_detail(concept=concept, identify_concept_reason=identify_concept_reason))
+        _step_started_at["context"] = _utc_now()
         # Kept in a local: the validation retry regenerates from this exact
         # context rather than rebuilding one, so every input reaching the first
         # pass reaches the retry by construction.
@@ -3118,6 +3173,8 @@ def generate_sql(
             status_sink=_ctx_builder_status,
             identify_concept_reason=identify_concept_reason,
         )
+        run_control.checkpoint("generate_sql", _event_detail(build_path_reason=_ctx_builder_status.get("build_path_reason")))
+        _sql_llm_start = _time_mod.monotonic()
         result = _generate_sql_with_llm(
             question=question,
             llm=llm,
@@ -3128,6 +3185,7 @@ def generate_sql(
             debug=debug,
             memory_context=memory_context,
         )
+        add_ms(_ctx_builder_durations, "sql_llm", (_time_mod.monotonic() - _sql_llm_start) * 1000)
 
         usage_metadata['generate_sql'] = {
             "approximate": result['apx_token_count'],
@@ -3153,6 +3211,7 @@ def generate_sql(
         _reasoning_context: dict = {}
 
         if enable_reasoning and sql_query is not None:
+            _step_started_at["reasoning"] = _utc_now()
             sql_query, generate_sql_reason, reasoning_duration, reasoning_status = handle_generate_sql_reasoning(
                 sql_query=sql_query,
                 question=question,
@@ -3193,6 +3252,8 @@ def generate_sql(
             )
 
         if should_validate_sql or enable_reasoning:
+            run_control.checkpoint("validate_sql", _event_detail(generate_sql_reason=generate_sql_reason))
+            _step_started_at["validate"] = _utc_now()
             # Validate & regenerate only once if reasoning enabled and validation is disabled
             validate_retries = 1 if not should_validate_sql else retries
             is_sql_valid, error, sql_query = handle_validate_generate_sql(
@@ -3242,8 +3303,12 @@ def generate_sql(
         "identify_concept_chain_duration": identify_concept_chain_duration,
         "technical_context_duration": _ctx_builder_durations.get("technical_context", 0),
         "technical_context_error": _ctx_builder_status.get("technical_context_error"),
+        "build_path_reason": _ctx_builder_status.get("build_path_reason"),
         "metadata_context_duration": _ctx_builder_durations.get("metadata_context", 0),
         "validate_sql_duration": _ctx_builder_durations.get("validate_sql", 0),
+        "sql_llm_duration": _ctx_builder_durations.get("sql_llm", 0),
+        "duration_breakdown": _ctx_builder_durations.get("breakdown"),
+        "step_started_at": _step_started_at,
         "usage_metadata": usage_metadata,
         "ontology": conn_params.get('ontology'),
         "conn_params": conn_params,

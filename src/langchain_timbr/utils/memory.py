@@ -11,6 +11,7 @@ Everything else in this module is an implementation detail.
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
@@ -105,9 +106,14 @@ def resolve_memory(
     timeout: Optional[int] = None,
     agent: Optional[str] = None,
     ontology: Optional[str] = None,
+    timings: Optional[dict] = None,
 ) -> Union[MemoryContext, MemoryDisabledSentinel]:
     """Resolve conversation memory and knowledge-base examples for the current
     invocation.
+
+    ``timings`` (optional) receives the time of each part in ms:
+    ``history_fetch``, ``kb_search`` (finding and searching the knowledge bases)
+    and ``classify`` (the follow-up / example-selection LLM call).
 
     Returns a ``MemoryContext`` when memory and/or knowledge-base retrieval is
     active and classification succeeds, or ``MEMORY_DISABLED`` when neither is
@@ -126,7 +132,9 @@ def resolve_memory(
 
     kb_names: List[str] = []
     if config.enable_knowledge_base:
+        _kb_start = time.perf_counter()
         kb_names = _resolve_available_kbs(conn_params, agent, ontology)
+        _add_ms(timings, "kb_search", _kb_start)
 
     if not memory_active and not kb_names:
         return MEMORY_DISABLED
@@ -143,10 +151,17 @@ def resolve_memory(
             memory_active=memory_active,
             kb_names=kb_names,
             ontology=ontology,
+            timings=timings,
         )
     except Exception as exc:
         logger.debug("Memory disabled for this invocation due to error: %s", exc)
         return MEMORY_DISABLED
+
+
+def _add_ms(timings: Optional[dict], key: str, started: float) -> None:
+    """Add the ms since ``started`` (a perf_counter value) to ``timings[key]``."""
+    if timings is not None:
+        timings[key] = timings.get(key, 0) + int((time.perf_counter() - started) * 1000)
 
 
 def _resolve_memory_impl(
@@ -160,18 +175,23 @@ def _resolve_memory_impl(
     memory_active: bool,
     kb_names: List[str],
     ontology: Optional[str],
+    timings: Optional[dict] = None,
 ) -> Union[MemoryContext, MemoryDisabledSentinel]:
     # Step 1 — fetch history (only when conversation memory is active)
     messages: List[Dict[str, Any]] = []
     if memory_active:
+        _started = time.perf_counter()
         messages = fetch_conversation_history(
             conn_params, conversation_id, memory_window_size
         ) or []
+        _add_ms(timings, "history_fetch", _started)
 
     # Step 2 — fetch KB examples (only when KBs are available)
     kb_matches: list = []
     if kb_names:
+        _started = time.perf_counter()
         kb_matches = _fetch_kb_examples(conn_params, prompt, kb_names, ontology, timeout)
+        _add_ms(timings, "kb_search", _started)
 
     # Nothing to work with on either channel → disabled
     if not messages and not kb_matches:
@@ -183,6 +203,7 @@ def _resolve_memory_impl(
     }
 
     # Step 4 — classify (memory follow-up + KB example selection together)
+    _started = time.perf_counter()
     classifier_output = classify_follow_up(
         llm=llm,
         conn_params=conn_params,
@@ -193,6 +214,7 @@ def _resolve_memory_impl(
         timeout=timeout,
         kb_matches=kb_matches,
     )
+    _add_ms(timings, "classify", _started)
     if classifier_output is None:
         return MEMORY_DISABLED
 

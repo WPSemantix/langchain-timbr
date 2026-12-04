@@ -8,6 +8,8 @@ from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_llm_utils import generate_sql
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
+from ..utils import run_control
+from ..utils.run_details import merge_breakdown, sql_trace_output
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +295,8 @@ class GenerateTimbrSqlChain(Chain):
         # ---- memory resolution (once per top-level invocation) ----
         _chain_ctx = self._received_chain_context
         if _chain_ctx.get("memory") is None and (self._enable_memory or config.enable_knowledge_base):
+            _mem_start = _now()
+            _memory_timings = {}
             _chain_ctx["memory"] = resolve_memory(
                 llm=self._llm,
                 conn_params=self._get_conn_params(),
@@ -303,7 +307,10 @@ class GenerateTimbrSqlChain(Chain):
                 concept_names=self._concepts_list,
                 agent=self._agent,
                 ontology=self._ontology,
+                timings=_memory_timings,
             )
+            _chain_ctx["duration"]["memory_context"] = int((_now() - _mem_start).total_seconds() * 1000)
+            merge_breakdown(_chain_ctx.setdefault("duration_breakdown", {}), {"memory": _memory_timings})
         memory_ctx = _chain_ctx.get("memory")
         memory_ctx = memory_ctx if isinstance(memory_ctx, MemoryContext) else None
 
@@ -370,6 +377,8 @@ class GenerateTimbrSqlChain(Chain):
                 rules=kb_rules,
             )
         except Exception as exc:
+            if run_control.is_cancelled():
+                raise  # recorded as cancelled by the base Chain
             error = str(exc)
             logger.error("GenerateTimbrSqlChain generate_sql failed: %s", error)
             if _log_ctx:
@@ -423,12 +432,24 @@ class GenerateTimbrSqlChain(Chain):
         _chain_ctx["duration"]["GenerateTimbrSqlChain"] = _duration_ms
         _chain_ctx["duration"]["reasoning"] = generate_res.get("reasoning_duration", 0) or 0
         _chain_ctx["duration"]["IdentifyTimbrConceptChain"] = generate_res.get("identify_concept_chain_duration")
+        # Same duration keys the execute chain reports, so both chains read alike.
+        for _key, _res_key in (
+            ("technical_context", "technical_context_duration"),
+            ("metadata_context", "metadata_context_duration"),
+            ("validate_sql", "validate_sql_duration"),
+            ("sql_llm", "sql_llm_duration"),
+        ):
+            if generate_res.get(_res_key):
+                _chain_ctx["duration"][_key] = generate_res[_res_key]
+        merge_breakdown(_chain_ctx.setdefault("duration_breakdown", {}), generate_res.get("duration_breakdown"))
         if generate_res.get("identify_concept_reason"):
             _chain_ctx["reasoning"]["identify_concept_reason"] = generate_res["identify_concept_reason"]
         if generate_res.get("generate_sql_reason"):
             _chain_ctx["reasoning"]["generate_sql_reason"] = generate_res["generate_sql_reason"]
         if generate_res.get("generate_sql_reasons"):
             _chain_ctx["reasoning"]["generate_sql_reasons"] = generate_res["generate_sql_reasons"]
+        if generate_res.get("build_path_reason"):
+            _chain_ctx["reasoning"]["build_path_reason"] = generate_res["build_path_reason"]
         _chain_ctx["tokens"]["GenerateTimbrSqlChain"] = {
             "total_tokens": _sum_token_field(usage_metadata, "total_tokens", "approximate"),
             "input_tokens":  _sum_token_field(usage_metadata, "input_tokens"),
@@ -474,6 +495,9 @@ class GenerateTimbrSqlChain(Chain):
                     # Only present when the technical-context pass was skipped, so the trace
                     # can explain a prompt that went out without statistics.
                     **({"technical_context_error": _tc_error} if _tc_error else {}),
+                    # Standalone run: one row carries the timings, breakdown and reasons
+                    # the execute chain spreads over its sub-step rows.
+                    **sql_trace_output(_chain_ctx),
                 },
                 is_sql_valid=is_sql_valid,
                 error=error if not is_sql_valid else None,

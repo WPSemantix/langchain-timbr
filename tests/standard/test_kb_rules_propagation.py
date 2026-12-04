@@ -537,6 +537,25 @@ def test_identical_planner_inputs_are_served_from_cache(dynamic):
     assert sink["anchor"] == "party" and sink["relationships"] == [] and sink["joined"] == {}
 
 
+def test_a_cache_hit_still_reports_the_build_path_reason(dynamic, monkeypatch):
+    import langchain_timbr.ontology_context as OC
+
+    real = OC.build_filtered_metadata
+    def _planner(**kw):
+        out = real(**kw)
+        out.stats = {"build_path_reason": "Looked for **x**."}
+        return out
+    monkeypatch.setattr(OC, "build_filtered_metadata", _planner)
+
+    first, second = {}, {}
+    dynamic.call(status_sink=first)
+    dynamic.call(status_sink=second, duration_sink=(durations := {}))
+
+    assert len(dynamic.planner_notes) == 1
+    assert first["build_path_reason"] == second["build_path_reason"] == "Looked for **x**."
+    assert durations["breakdown"]["metadata"] == {"resolved_by": "cache"}
+
+
 def test_evaluator_feedback_in_the_note_forces_a_replan(dynamic):
     dynamic.call()
     dynamic.call(note=CRITIQUE)

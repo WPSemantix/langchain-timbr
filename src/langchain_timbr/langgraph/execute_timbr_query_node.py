@@ -137,7 +137,7 @@ class ExecuteSemanticQueryNode:
         _state_get = state.get if hasattr(state, 'get') else lambda k, d=None: d
         conversation_id = _state_get('conversation_id', None)
         chain_context = _state_get('chain_context', None)
-        return self.chain.invoke({"prompt": prompt, "conversation_id": conversation_id, "chain_context": chain_context})
+        return self.chain.invoke({"prompt": prompt, "conversation_id": conversation_id, "chain_context": chain_context, "run_handle": _state_get("run_handle", None)})
 
 
     def __call__(self, state: dict) -> dict:
