@@ -10,6 +10,7 @@ With no handle every function here is a no-op. Cancel is cooperative: a running
 LLM call or Timbr query is never interrupted — the run stops at the next
 ``checkpoint``.
 """
+import contextlib
 import contextvars
 import threading
 import time
@@ -115,3 +116,27 @@ def checkpoint(stage: Optional[str] = None, detail: Any = None) -> None:
         raise RunCancelled()
     if stage:
         emit(stage, detail)
+
+
+@contextlib.contextmanager
+def attach(handle: RunHandle):
+    """Bind ``handle`` for everything run inside the block, e.g. a LangGraph graph:
+
+        with attach(handle):
+            graph.invoke(state, config)
+
+    Nodes and chains see the handle without it being in the graph state (a
+    checkpointer cannot serialize it). Emits ``started`` on entry and
+    ``done`` / ``error`` / ``cancelled`` on exit; exceptions propagate.
+    """
+    token = bind(handle)
+    if token is not None:
+        emit("started")
+    error = None
+    try:
+        yield handle
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        unbind(token, error)

@@ -321,12 +321,55 @@ class TestCopilotReviewFixes:
                 chain.invoke({"sql": "SELECT 1", "prompt": "q", "run_handle": handle})
         validate.assert_not_called()
 
-    def test_execute_node_reads_the_handle_from_attribute_state(self, mock_llm):
-        from types import SimpleNamespace
+
+class TestLangGraph:
+    """The handle is attached around graph.invoke, never put in the graph state:
+    a checkpointer cannot serialize it."""
+
+    def _graph(self, node):
+        from typing import Any, TypedDict
+        from langgraph.checkpoint.memory import MemorySaver
+        from langgraph.graph import END, START, StateGraph
+
+        class State(TypedDict, total=False):
+            prompt: str
+            sql: str
+            rows: Any
+
+        graph = StateGraph(State)
+        graph.add_node("execute", node)
+        graph.add_edge(START, "execute")
+        graph.add_edge("execute", END)
+        return graph.compile(checkpointer=MemorySaver())
+
+    def _node(self, mock_llm):
         from langchain_timbr import ExecuteSemanticQueryNode
         node = ExecuteSemanticQueryNode(llm=mock_llm, **CONN)
+        return lambda state: {k: v for k, v in node.run(state).items() if k in ("sql", "rows")}
+
+    def test_checkpointed_graph_runs_with_an_attached_handle(self, posts, mock_llm):
+        from langchain_timbr import attach
         handle = RunHandle()
-        state = SimpleNamespace(messages=[{"content": "q"}], run_handle=handle)
-        with patch.object(node.chain, "invoke", return_value={}) as invoke:
-            node.run(state)
-        assert invoke.call_args[0][0]["run_handle"] is handle
+        graph = self._graph(self._node(mock_llm))
+        with patch(GEN_SQL, return_value=_generated()), patch(RUN_QUERY, return_value=[{"n": 1}]):
+            with attach(handle):
+                out = graph.invoke({"prompt": "q"}, {"configurable": {"thread_id": "t1"}})
+        assert out["rows"] == [{"n": 1}]
+        assert _stages(handle) == ["started", "execute_query", "done"]
+
+    def test_cancel_stops_the_graph(self, posts, mock_llm):
+        from langchain_timbr import attach
+        handle = RunHandle()
+
+        def _generate_then_cancel(*args, **kwargs):
+            handle.cancel()
+            return _generated()
+
+        graph = self._graph(self._node(mock_llm))
+        with patch(GEN_SQL, side_effect=_generate_then_cancel), patch(RUN_QUERY) as run_query:
+            with pytest.raises(RunCancelled):
+                with attach(handle):
+                    graph.invoke({"prompt": "q"}, {"configurable": {"thread_id": "t2"}})
+        run_query.assert_not_called()
+        assert _stages(handle)[-1] == "cancelled"
+        assert run_control.current() is None
