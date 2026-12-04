@@ -44,6 +44,9 @@ class RunHandle:
         # True once a checkpoint stopped the run. A cancel that arrives after the
         # last checkpoint does not stop it, so the run still ends ``done``.
         self.stopped = False
+        # Result error of the last chain that finished under an outer binding
+        # (``attach``); the outermost finishes last, so it decides the outcome.
+        self.last_error: Optional[str] = None
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -82,8 +85,12 @@ def bind(handle: Any):
 
 
 def unbind(token, error: Any = None) -> None:
-    """Undo ``bind`` and emit the run's terminal event. No-op for a None token."""
+    """Undo ``bind`` and emit the run's terminal event. With a None token (the
+    handle was bound further out) only record ``error`` for that outer binding."""
     if token is None:
+        handle = _current.get()
+        if handle is not None:
+            handle.last_error = str(error) if error else None
         return
     handle = _current.get()
     if handle is not None:
@@ -139,4 +146,4 @@ def attach(handle: RunHandle):
         error = exc
         raise
     finally:
-        unbind(token, error)
+        unbind(token, error or handle.last_error)

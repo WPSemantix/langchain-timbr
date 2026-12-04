@@ -373,3 +373,24 @@ class TestLangGraph:
         run_query.assert_not_called()
         assert _stages(handle)[-1] == "cancelled"
         assert run_control.current() is None
+
+    def test_a_returned_error_ends_the_attached_run_as_error(self, posts, mock_llm):
+        from langchain_timbr import attach
+        handle = RunHandle()
+        chain = ExecuteTimbrQueryChain(llm=mock_llm, **CONN)
+        with patch(GEN_SQL, return_value=_generated(sql=None, error="no concept")):
+            with attach(handle):
+                result = chain.invoke({"prompt": "q"})
+        assert result["error"]
+        assert handle.status == "error"
+
+    def test_a_later_success_clears_an_earlier_error(self, posts, mock_llm):
+        from langchain_timbr import attach
+        handle = RunHandle()
+        chain = ExecuteTimbrQueryChain(llm=mock_llm, **CONN)
+        with attach(handle):
+            with patch(GEN_SQL, return_value=_generated(sql=None, error="no concept")):
+                chain.invoke({"prompt": "q"})
+            with patch(GEN_SQL, return_value=_generated()), patch(RUN_QUERY, return_value=[{"n": 1}]):
+                chain.invoke({"prompt": "q"})
+        assert handle.status == "done"
