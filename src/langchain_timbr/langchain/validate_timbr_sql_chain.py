@@ -8,6 +8,7 @@ from ..utils.general import parse_list, to_integer, to_boolean, validate_timbr_c
 from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_llm_utils import generate_sql
 from ..utils.timbr_utils import validate_sql
+from ..utils import run_control
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
 
@@ -297,6 +298,7 @@ class ValidateTimbrSqlChain(Chain):
             log_agent_step(_log_ctx)
 
         _chain_start = _now()
+        run_control.checkpoint("validate_sql")
         is_sql_valid, error, sql = validate_sql(sql, self._get_conn_params())
 
         if not is_sql_valid:

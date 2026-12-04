@@ -312,6 +312,28 @@ class TestOrchestratorActionLoop:
         # No reanchor — effective_anchor stays None.
         assert result.effective_anchor is None
         assert len(llm.calls) == 1
+        # No conditions in the planner's answer -> no plan summary.
+        assert result.stats["build_path_reason"] == ""
+
+    def test_build_path_conditions_become_the_plan_summary(self):
+        payload = json.loads(_build_path_payload(
+            selected_concepts=["customer", "order"],
+            segments=[{"from": "customer", "rel": "made_order", "to": "order"}],
+        ))
+        payload["conditions"] = ["customers with orders -> P1"]
+        result = _bf.build_filtered_metadata(
+            question="customers with orders",
+            anchor="customer",
+            ontology=_simple_ontology(),
+            llm=ScriptedLLM([json.dumps(payload)]),
+            config=self._config_no_count_trigger(),
+            graph_depth=2,
+        )
+        assert result.stats["resolved_by"] == "llm_paths"
+        assert result.stats["build_path_reason"] == "Looked for **customers with orders** (customer → order)."
+        # Planner time, for the ContextBuilderStep breakdown.
+        assert result.stats["planner_rounds"] == 1
+        assert result.stats["planner_ms"] >= 0
 
     def test_reanchor_swaps_anchor_and_restarts(self):
         """Reanchor: planner emits reanchor → orchestrator swaps and re-renders

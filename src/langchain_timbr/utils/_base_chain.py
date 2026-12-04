@@ -2,6 +2,8 @@ import threading
 from typing import Any, Dict, List, Optional
 from langchain_core.runnables import Runnable
 
+from . import run_control
+
 try:
     from langsmith import trace as ls_trace
     _LANGSMITH_AVAILABLE = True
@@ -126,43 +128,75 @@ class Chain(Runnable):
         except Exception:
             pass
 
+    def _record_cancel(self, start_time) -> None:
+        """Record a cancelled run: one ``cancelled`` trace row from the innermost
+        chain that saw it, and the history row this chain opened (if any)."""
+        try:
+            from .chain_logger import log_chain_trace
+
+            handle = run_control.current()
+            ctx = self._owned_log_ctx or self._received_log_ctx
+            if handle is not None and not handle.cancel_traced and ctx is not None:
+                handle.cancel_traced = True
+                log_chain_trace(
+                    ctx=ctx,
+                    chain_type=self.__class__.__name__,
+                    start_time=start_time,
+                    status="cancelled",
+                    question=ctx.prompt,
+                    ontology=ctx.ontology,
+                    concept=ctx.concept,
+                    error=run_control.CANCELLED_ERROR,
+                )
+        except Exception:
+            pass
+        self._close_owned_log_on_error(run_control.CANCELLED_ERROR)
+
     def _call_with_log_closure(self, input: Dict[str, Any]) -> Dict[str, Any]:
         """Run ``_call``; a failure — raised or returned as ``error`` — is written
         to the log so the execution does not stay in 'running'."""
+        from datetime import datetime, timezone
+
         self._owned_log_ctx = None
+        start_time = datetime.now(timezone.utc)
         try:
             result = self._call(input)
         except Exception as exc:
+            if run_control.is_cancelled():
+                self._record_cancel(start_time)
+                raise run_control.RunCancelled() from exc
             self._close_owned_log_on_error(exc)
             raise
         self._close_owned_log_on_error(result.get("error"), result)
         result["chain_context"] = self._received_chain_context
         return result
 
+    def _run(self, input: Dict[str, Any]) -> Dict[str, Any]:
+        if _LANGSMITH_AVAILABLE:
+            with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
+                result = self._call_with_log_closure(input)
+                rt.end(outputs=result)
+                return result
+        return self._call_with_log_closure(input)
+
     def invoke(self, input: Dict[str, Any], config=None, log_ctx=None, **kwargs) -> Dict[str, Any]:
         self._received_log_ctx = log_ctx
         self._received_chain_context = _init_chain_context(input.get("chain_context"))
         owns_scope = self._enter_question_scope()
+        run_token = run_control.bind(input.get("run_handle"))
+        if run_token is not None:
+            run_control.emit("started")
+        error = None
         try:
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                    result = self._call_with_log_closure(input)
-                    rt.end(outputs=result)
-                    return result
-            return self._call_with_log_closure(input)
+            result = self._run(input)
+            error = result.get("error")
+            return result
+        except Exception as exc:
+            error = exc
+            raise
         finally:
             self._exit_question_scope(owns_scope)
+            run_control.unbind(run_token, error)
 
     async def ainvoke(self, input: Dict[str, Any], config=None, log_ctx=None, **kwargs) -> Dict[str, Any]:
-        self._received_log_ctx = log_ctx
-        self._received_chain_context = _init_chain_context(input.get("chain_context"))
-        owns_scope = self._enter_question_scope()
-        try:
-            if _LANGSMITH_AVAILABLE:
-                with ls_trace(name=self.__class__.__name__, run_type="chain", inputs={"input": input}) as rt:
-                    result = self._call_with_log_closure(input)
-                    rt.end(outputs=result)
-                    return result
-            return self._call_with_log_closure(input)
-        finally:
-            self._exit_question_scope(owns_scope)
+        return self.invoke(input, config=config, log_ctx=log_ctx, **kwargs)

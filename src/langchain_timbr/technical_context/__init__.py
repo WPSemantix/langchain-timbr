@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import time
 from contextlib import contextmanager
 from typing import Any
 
@@ -102,6 +103,7 @@ def build_technical_context(
     config: TechnicalContextConfig | None = None,
     llm=None,
     priority_columns: set[str] | frozenset[str] | None = None,
+    timings: dict | None = None,
 ) -> TechnicalContextResult:
     """Build technical context annotations for all columns.
 
@@ -125,6 +127,8 @@ def build_technical_context(
             value-matched columns. CATEGORICAL_ENUM ones are also protected from
             trimming, so their full value list is shown; others (IDs, free text)
             stay trimmable, so an LLM pick cannot blow the budget.
+        timings: Optional dict; a fresh (not memoized) run adds its phase times
+            to it in ms: ``stats_load``, ``extraction``, ``matching``, ``assembly``.
 
     Returns:
         TechnicalContextResult with column_annotations dict.
@@ -143,6 +147,7 @@ def build_technical_context(
         if memoized is not None:
             return memoized
 
+    _t_start = time.perf_counter()
     # 1. Load statistics for all columns
     stats_columns = [{"name": c["name"], "type": c.get("type", "")} for c in columns]
     stats_loader_config = StatisticsLoaderConfig(
@@ -159,7 +164,9 @@ def build_technical_context(
         )
     except Exception as e:
         logger.warning("Failed to load column statistics: %s", e)
+        _add_timings(timings, stats_load=time.perf_counter() - _t_start)
         return TechnicalContextResult(column_annotations={}, metadata={"error": str(e)})
+    _t_stats = time.perf_counter()
 
     # 2. Classify semantic types and build ColumnRefs
     col_refs: list[ColumnRef] = []
@@ -223,6 +230,7 @@ def build_technical_context(
     else:
         candidates = extract_prompt_tokens(question)
 
+    _t_extracted = time.perf_counter()
     # 5. Run matchers per column (same cascade in ALL modes)
     # We run matchers for EVERY column with stats, including ID and FREE_TEXT.
     # The previous early-skip silently dropped categorical dimension columns
@@ -293,6 +301,7 @@ def build_technical_context(
         if matches:
             matches_by_column[col_ref.name] = matches
 
+    _t_matched = time.perf_counter()
     # Update priority bands based on match status (planner-chosen columns rank
     # as matched)
     for col_ref in col_refs:
@@ -347,4 +356,19 @@ def build_technical_context(
     result = TechnicalContextResult(column_annotations=annotations, metadata=metadata)
     if scope is not None:
         scope[scope_key] = result
+    _add_timings(
+        timings,
+        stats_load=_t_stats - _t_start,
+        extraction=_t_extracted - _t_stats,
+        matching=_t_matched - _t_extracted,
+        assembly=time.perf_counter() - _t_matched,
+    )
     return result
+
+
+def _add_timings(timings: dict | None, **seconds: float) -> None:
+    """Add phase durations (given in seconds) to ``timings`` in ms."""
+    if timings is None:
+        return
+    for key, value in seconds.items():
+        timings[key] = int(timings.get(key, 0)) + int(value * 1000)

@@ -26,6 +26,7 @@ envelope) is stable; only the LLM contract changes.
 from __future__ import annotations
 
 import logging
+import time
 from itertools import combinations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
@@ -55,6 +56,7 @@ from .menu_builder import (
     split_bands,
 )
 from .metadata_config import MetadataContextConfig
+from .plan_summary import summarize_build_path
 from .metadata_types import (
     EdgeMeta,
     PathSegment,
@@ -343,6 +345,7 @@ def build_filtered_metadata(
                 expand_count, reanchor_count, menu_size=len(menu_entries),
             )
             stats.setdefault("allowed_actions_history", []).append(list(allowed))
+            _planner_start = time.perf_counter()
             step1, valid_paths = _step1_with_validation_retries(
                 llm=llm, question=question, anchor=current_anchor,
                 compact_ddl=compact_ddl, edge_index=edge_index, config=config,
@@ -353,6 +356,9 @@ def build_filtered_metadata(
                 initial_action_errors=pending_action_errors,
                 memory_context=memory_context,
             )
+            # Planner rounds (incl. their validation retries), for the trace.
+            stats["planner_ms"] = stats.get("planner_ms", 0) + int((time.perf_counter() - _planner_start) * 1000)
+            stats["planner_rounds"] = stats.get("planner_rounds", 0) + 1
             # Consume any pending errors — they've been delivered to the LLM.
             pending_action_errors = None
             requested_action = getattr(step1, "action", "build_path") or "build_path"
@@ -513,9 +519,20 @@ def build_filtered_metadata(
 
         effective_anchor = current_anchor if current_anchor != anchor else None
 
+        # User-facing summary of the plan. The planner's condition -> path
+        # mapping holds only when its own paths are used (Branch 1); otherwise
+        # the conditions are listed with the paths actually used, if any.
+        _summary_args = dict(
+            conditions=getattr(step1, "conditions", None),
+            properties=stats["planner_selected_properties"],
+            overrides=accepted_overrides,
+        )
+        stats["build_path_reason"] = summarize_build_path(paths=[], use_path_ids=False, **_summary_args)
+
         # Branch 1 — planner produced validated paths.
         if valid_paths:
             stats["resolved_by"] = "llm_paths"
+            stats["build_path_reason"] = summarize_build_path(paths=valid_paths, **_summary_args)
             return _assemble_result(
                 anchor=current_anchor, valid_paths=valid_paths,
                 compact_ddl=compact_ddl, accepted_overrides=accepted_overrides,
@@ -568,6 +585,9 @@ def build_filtered_metadata(
                     )
                 if rescue_paths:
                     stats["resolved_by"] = "bfs_selected_concepts"
+                    stats["build_path_reason"] = summarize_build_path(
+                        paths=rescue_paths, use_path_ids=False, **_summary_args
+                    )
                     stats["rescue_path_count"] = len(rescue_paths)
                     return _assemble_result(
                         anchor=current_anchor, valid_paths=rescue_paths,

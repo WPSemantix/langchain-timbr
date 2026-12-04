@@ -9,6 +9,10 @@ from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_utils import run_query, validate_sql, build_server_url, _get_ontology_version
 from ..utils.error_classes import NON_RETRYABLE, classify_error
 from .. import ontology_metadata
+from ..utils import run_control
+from ..utils.run_details import (
+    context_breakdown, context_duration, history_sql_reason, merge_breakdown, sql_trace_output,
+)
 from ..utils.timbr_llm_utils import generate_sql, repair_sql, CANNOT_FIX, _wrap_llm_usage
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
@@ -412,6 +416,7 @@ class ExecuteTimbrQueryChain(Chain):
         identify_concept_reason = None
         generate_sql_reason = None
         generate_sql_reasons = []
+        build_path_reason = None
         query_corrected = None
         _generate_sql_chain_duration_ms = 0
         _reasoning_duration_ms = 0
@@ -421,12 +426,18 @@ class ExecuteTimbrQueryChain(Chain):
         _validate_sql_duration_ms = 0
         _memory_usage = {}
         _memory_context_duration_ms = 0
+        _sql_llm_ms = 0
+        _execute_query_ms = 0
+        # First start of each sub-step (memory / context / reasoning / validate), for the trace.
+        _step_starts = {}
 
         # ---- memory resolution (once per top-level invocation) ----
         _chain_ctx = self._received_chain_context
         if _chain_ctx.get("memory") is None and (self._enable_memory or config.enable_knowledge_base):
             import time as _mem_time
             _mem_start = _mem_time.monotonic()
+            _step_starts["memory"] = _now()
+            _memory_timings = {}
             _chain_ctx["memory"] = resolve_memory(
                 llm=_wrap_llm_usage(self._llm, _memory_usage, "memory_context"),
                 conn_params=self._get_conn_params(),
@@ -437,8 +448,10 @@ class ExecuteTimbrQueryChain(Chain):
                 concept_names=self._concepts_list,
                 agent=self._agent,
                 ontology=self._ontology,
+                timings=_memory_timings,
             )
             _memory_context_duration_ms = int((_mem_time.monotonic() - _mem_start) * 1000)
+            merge_breakdown(_chain_ctx.setdefault("duration_breakdown", {}), {"memory": _memory_timings})
         memory_ctx = _chain_ctx.get("memory")
         memory_ctx = memory_ctx if isinstance(memory_ctx, MemoryContext) else None
 
@@ -530,6 +543,7 @@ class ExecuteTimbrQueryChain(Chain):
                             f"query that achieves the intended result. If no change to the SQL can fix this error, "
                             f"return exactly {CANNOT_FIX} as the result."
                         )
+                    run_control.checkpoint("retry")
                     repair_res = repair_sql(
                         question=prompt,
                         llm=self._llm,
@@ -543,6 +557,9 @@ class ExecuteTimbrQueryChain(Chain):
                         memory_context=memory_ctx,
                     )
                     _generate_sql_chain_duration_ms += int((_now() - _gen_start).total_seconds() * 1000)
+                    _repair_durations = repair_res.get("durations") or {}
+                    _sql_llm_ms += _repair_durations.get("sql_llm", 0) or 0
+                    _validate_sql_duration_ms += _repair_durations.get("validate_sql", 0) or 0
                     usage_metadata = self._summarize_usage_metadata(usage_metadata, repair_res.get("usage_metadata", {}))
                     if _log_ctx:
                         # The regeneration for failed SQL (an empty-result retry is already in
@@ -570,6 +587,10 @@ class ExecuteTimbrQueryChain(Chain):
                     _technical_context_duration_ms += generate_res.get("technical_context_duration", 0) or 0
                     _metadata_context_duration_ms += generate_res.get("metadata_context_duration", 0) or 0
                     _validate_sql_duration_ms += generate_res.get("validate_sql_duration", 0) or 0
+                    _sql_llm_ms += generate_res.get("sql_llm_duration", 0) or 0
+                    merge_breakdown(_chain_ctx.setdefault("duration_breakdown", {}), generate_res.get("duration_breakdown"))
+                    for _step, _started in (generate_res.get("step_started_at") or {}).items():
+                        _step_starts.setdefault(_step, _started)
                     conn_params = generate_res.get("conn_params")
                     sql = generate_res.get("sql", "")
                     ontology_name = generate_res.get("ontology", ontology_name)
@@ -585,6 +606,7 @@ class ExecuteTimbrQueryChain(Chain):
                     identify_concept_reason = generate_res.get("identify_concept_reason")
                     generate_sql_reason = generate_res.get("generate_sql_reason")
                     generate_sql_reasons.extend(generate_res.get("generate_sql_reasons") or [])
+                    build_path_reason = build_path_reason or generate_res.get("build_path_reason")
                     if generate_res.get("query_corrected"):
                         query_corrected = generate_res["query_corrected"]
                     _gen_meta = generate_res.get("usage_metadata", {})
@@ -613,6 +635,8 @@ class ExecuteTimbrQueryChain(Chain):
                 sql_key = (sql or "").strip()
                 is_sql_not_tried = sql_key not in executed
 
+                run_control.checkpoint("execute_query", {"sql": sql} if sql else None)
+                _exec_start = _now()
                 if _log_ctx:
                     _log_ctx.current_step = "executing_query"
                     log_agent_step(_log_ctx)
@@ -656,6 +680,7 @@ class ExecuteTimbrQueryChain(Chain):
                     if executed[sql_key]["error"]:
                         error = executed[sql_key]["error"]
                         is_sql_valid = False
+                _execute_query_ms += int((_now() - _exec_start).total_seconds() * 1000)
 
                 if iteration < self._no_results_max_retries:
                     # If no rows are returned and we should infer the result, we will try to re-generate the SQL query
@@ -698,6 +723,10 @@ class ExecuteTimbrQueryChain(Chain):
                 _chain_ctx["duration"]["metadata_context"] = _metadata_context_duration_ms
             if _validate_sql_duration_ms:
                 _chain_ctx["duration"]["validate_sql"] = _validate_sql_duration_ms
+            if _sql_llm_ms:
+                _chain_ctx["duration"]["sql_llm"] = _sql_llm_ms
+            if _execute_query_ms:
+                _chain_ctx["duration"]["execute_query"] = _execute_query_ms
             if _memory_usage:
                 usage_metadata = self._summarize_usage_metadata(usage_metadata, _memory_usage)
             if identify_concept_reason:
@@ -706,6 +735,8 @@ class ExecuteTimbrQueryChain(Chain):
                 _chain_ctx["reasoning"]["generate_sql_reason"] = generate_sql_reason
             if generate_sql_reasons:
                 _chain_ctx["reasoning"]["generate_sql_reasons"] = generate_sql_reasons
+            if build_path_reason:
+                _chain_ctx["reasoning"]["build_path_reason"] = build_path_reason
             _chain_ctx["tokens"]["ExecuteTimbrQueryChain"] = {
                 "total_tokens": _sum_token_field(usage_metadata, "total_tokens", "approximate"),
                 "input_tokens":  _sum_token_field(usage_metadata, "input_tokens"),
@@ -741,16 +772,21 @@ class ExecuteTimbrQueryChain(Chain):
                     }
 
                 # --- Synthetic sub-step trace rows (reasoning / validate /
-                # context-builder). Each reports its measured duration by
-                # back-dating start_time; tokens are the subset of usage_metadata
-                # attributable to that step. Only emitted when the step actually ran.
-                _substeps = []  # (chain_type, duration_ms, usage, chain_output)
+                # context-builder). Each reports its measured duration from the
+                # step's real start (back-dated from now when the start is
+                # unknown); tokens are the subset of usage_metadata attributable
+                # to that step. Only emitted when the step actually ran. Durations
+                # come from chain_context, so the trace matches what the caller gets.
+                _durs = _chain_ctx["duration"]
+                _bd = _chain_ctx.get("duration_breakdown")
+                _substeps = []  # (chain_type, duration_ms, usage, chain_output, started_at)
                 if _reasoning_duration_ms:
                     _substeps.append((
                         "ReasoningStep",
                         _reasoning_duration_ms,
                         _usage_subset(("sql_reasoning_step_", "generate_sql_reasoning_step_")),
                         {"generate_sql_reasons": generate_sql_reasons},
+                        _step_starts.get("reasoning"),
                     ))
 
                 _validate_usage = _usage_subset(("generate_sql_validation_regen_",))
@@ -760,30 +796,30 @@ class ExecuteTimbrQueryChain(Chain):
                         _validate_sql_duration_ms,
                         _validate_usage,  # tokens only when an LLM regen actually occurred
                         {"validated": True},
+                        _step_starts.get("validate"),
                     ))
 
                 _ctx_usage = _usage_subset(("memory_context", "technical_context", "metadata_context"))
-                _ctx_total_ms = (
-                    _memory_context_duration_ms
-                    + _technical_context_duration_ms
-                    + _metadata_context_duration_ms
-                )
+                # The TC top-up runs inside the metadata builder: counted once.
+                _ctx_total_ms = context_duration(_durs, _bd)
                 if _ctx_total_ms or _ctx_usage:
                     _substeps.append((
                         "ContextBuilderStep",
                         _ctx_total_ms,
                         _ctx_usage,
                         {
-                            "memory_context_duration": _memory_context_duration_ms,
-                            "technical_context_duration": _technical_context_duration_ms,
-                            "metadata_context_duration": _metadata_context_duration_ms,
+                            "memory_context_duration": _durs.get("memory_context", 0),
+                            "technical_context_duration": _durs.get("technical_context", 0),
+                            "metadata_context_duration": _durs.get("metadata_context", 0),
+                            "breakdown": context_breakdown(_durs, _bd),
                         },
+                        _step_starts.get("memory") or _step_starts.get("context"),
                     ))
 
                 # The chain row carries only the tokens no sub-step row reports, so the
                 # trace rows of a run add up to its history total instead of counting
                 # the sub-steps twice.
-                _in_substeps = {k for _, _, step_usage, _ in _substeps for k in step_usage}
+                _in_substeps = {k for _, _, step_usage, _, _ in _substeps for k in step_usage}
                 log_chain_trace(
                     ctx=_log_ctx,
                     chain_type="ExecuteTimbrQueryChain",
@@ -794,18 +830,24 @@ class ExecuteTimbrQueryChain(Chain):
                     concept=concept_name,
                     schema=schema_name,
                     generated_sql=sql,
-                    chain_output={"row_count": len(rows) if rows else 0, "generate_sql_reason": generate_sql_reason},
+                    chain_output={
+                        "row_count": len(rows) if rows else 0,
+                        "generate_sql_reason": generate_sql_reason,
+                        **sql_trace_output(_chain_ctx, include_breakdown=False),
+                    },
                     rows_returned=len(rows) if rows else 0,
+                    is_sql_valid=is_sql_valid,
                     error=final_error,
                     reasoning_status=reasoning_status,
                     usage_metadata={k: v for k, v in (usage_metadata or {}).items() if k not in _in_substeps},
                     additional_options=query_corrected_options(query_corrected),
                 )
-                for chain_type, duration_ms, step_usage, chain_output in _substeps:
+                for chain_type, duration_ms, step_usage, chain_output, started_at in _substeps:
                     log_chain_trace(
                         ctx=_log_ctx,
                         chain_type=chain_type,
-                        start_time=_now() - timedelta(milliseconds=duration_ms or 0),
+                        start_time=started_at or (_now() - timedelta(milliseconds=duration_ms or 0)),
+                        duration_ms=duration_ms or 0,
                         status="failed" if final_error else "completed",
                         question=prompt,
                         ontology=ontology_name,
@@ -836,7 +878,10 @@ class ExecuteTimbrQueryChain(Chain):
                     llm_type=get_llm_type(self._llm),
                     llm_model=get_llm_model(self._llm),
                     identify_concept_reason=identify_concept_reason,
-                    generate_sql_reason=generate_sql_reasons[0]["reason"] if generate_sql_reasons else generate_sql_reason,
+                    generate_sql_reason=(
+                        history_sql_reason(_chain_ctx["reasoning"])
+                        or (generate_sql_reasons[0]["reason"] if generate_sql_reasons else generate_sql_reason)
+                    ),
                     generate_sql_reasons=generate_sql_reasons or None,
                     identify_concept_chain_duration=_durations.get("IdentifyTimbrConceptChain"),
                     generate_sql_chain_duration=_durations.get("GenerateTimbrSqlChain"),
