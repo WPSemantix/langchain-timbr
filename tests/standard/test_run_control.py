@@ -277,3 +277,56 @@ def test_the_handle_carries_the_runs_query_id(posts, mock_llm):
     assert handle.query_id and handle.snapshot()["query_id"] == handle.query_id
     assert result.get("query_id") == handle.query_id
     assert {t["query_id"] for t in _of(posts, TRACE)} == {handle.query_id}
+
+
+class TestCopilotReviewFixes:
+    """PR #93 review: every chain stops at its own checkpoint, the handle agrees
+    with the result, and its query_id matches what was logged."""
+
+    def test_a_cancel_after_the_last_checkpoint_does_not_rewrite_the_outcome(self, posts, mock_llm):
+        handle = RunHandle()
+
+        def _run_then_cancel(*args, **kwargs):
+            handle.cancel()  # too late: no checkpoint follows the final query
+            return [{"n": 1}]
+
+        agent = create_timbr_sql_agent(llm=mock_llm, generate_answer=False, enable_sql_history=True, **CONN)
+        with patch(GEN_SQL, return_value=_generated()), patch(RUN_QUERY, side_effect=_run_then_cancel):
+            result = agent.invoke({"input": "q", "run_handle": handle})
+        assert result["error"] is None
+        assert handle.status == "done"
+        (history,) = _of(posts, HISTORY)
+        assert history["status"] == "completed"
+        # The handle's id is the one the history row was written under.
+        assert handle.query_id == history["query_id"] == result["query_id"]
+
+    def test_identify_chain_stops_before_the_llm(self, posts, mock_llm):
+        from langchain_timbr import IdentifyTimbrConceptChain
+        handle = RunHandle()
+        handle.cancel()
+        chain = IdentifyTimbrConceptChain(llm=mock_llm, enable_trace=True, **CONN)
+        with patch("langchain_timbr.langchain.identify_concept_chain.determine_concept") as determine:
+            with pytest.raises(RunCancelled):
+                chain.invoke({"prompt": "q", "run_handle": handle})
+        determine.assert_not_called()
+        assert [t["status"] for t in _of(posts, TRACE)] == ["cancelled"]
+
+    def test_validate_chain_stops_before_the_database(self, posts, mock_llm):
+        from langchain_timbr import ValidateTimbrSqlChain
+        handle = RunHandle()
+        handle.cancel()
+        chain = ValidateTimbrSqlChain(llm=mock_llm, **CONN)
+        with patch("langchain_timbr.langchain.validate_timbr_sql_chain.validate_sql") as validate:
+            with pytest.raises(RunCancelled):
+                chain.invoke({"sql": "SELECT 1", "prompt": "q", "run_handle": handle})
+        validate.assert_not_called()
+
+    def test_execute_node_reads_the_handle_from_attribute_state(self, mock_llm):
+        from types import SimpleNamespace
+        from langchain_timbr import ExecuteSemanticQueryNode
+        node = ExecuteSemanticQueryNode(llm=mock_llm, **CONN)
+        handle = RunHandle()
+        state = SimpleNamespace(messages=[{"content": "q"}], run_handle=handle)
+        with patch.object(node.chain, "invoke", return_value={}) as invoke:
+            node.run(state)
+        assert invoke.call_args[0][0]["run_handle"] is handle

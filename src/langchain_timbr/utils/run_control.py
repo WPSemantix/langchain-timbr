@@ -40,6 +40,9 @@ class RunHandle:
         # Set by the first chain that records the cancel in the trace log, so
         # the enclosing chains do not record it again.
         self.cancel_traced = False
+        # True once a checkpoint stopped the run. A cancel that arrives after the
+        # last checkpoint does not stop it, so the run still ends ``done``.
+        self.stopped = False
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -99,13 +102,16 @@ def emit(stage: str, detail: Any = None) -> None:
 
 
 def is_cancelled() -> bool:
+    """True when a checkpoint stopped this run (not merely when a cancel was requested)."""
     handle = _current.get()
-    return handle is not None and handle.cancelled
+    return handle is not None and handle.stopped
 
 
 def checkpoint(stage: Optional[str] = None, detail: Any = None) -> None:
     """Stop here if the caller cancelled; otherwise emit ``stage`` (when given)."""
-    if is_cancelled():
+    handle = _current.get()
+    if handle is not None and handle.cancelled:
+        handle.stopped = True
         raise RunCancelled()
     if stage:
         emit(stage, detail)

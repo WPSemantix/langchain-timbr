@@ -265,11 +265,10 @@ class TimbrSqlAgent(Runnable):
 
         _log_ctx = None
         _delegated_ctx = None
-        _query_id = new_query_id()
 
         if self._enable_logging:
             _log_ctx = AgentLogContext(
-                query_id=_query_id,
+                query_id=new_query_id(),
                 agent_name=self._chain._agent or "",
                 ontology=self._chain._ontology or "",
                 url=build_server_url(self._chain._url, config.thrift_host, config.thrift_port),

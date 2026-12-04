@@ -253,6 +253,7 @@ class IdentifyTimbrConceptChain(Chain):
             log_agent_step(_log_ctx)
 
         _chain_start = _now()
+        run_control.checkpoint("identify_concept")
         try:
             from ..kbclient import fetch_rules
             kb_rules = fetch_rules(
