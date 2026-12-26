@@ -23,15 +23,11 @@ Timbr LangChain LLM SDK is a Python SDK that extends LangChain and LangGraph wit
 
 ### Python 3.14 note
 
-> IMPORTANT for Python 3.14 users
+> Python 3.14 supports the base package and every provider extra except `databricks`.
 >
-> Python 3.14 currently has partial support.
-> Base package installation is supported, but some optional provider extras may
-> still be unavailable on 3.14 due to upstream package constraints.
->
-> If an extras install fails on 3.14, install the base package first:
->
-> `python -m pip install langchain-timbr`
+> The Databricks LangChain package depends on `databricks-connect`, which cannot be
+> installed on 3.14 yet. On 3.14, installing the `databricks` extra (or `all`) skips the
+> Databricks packages. To use Databricks as the LLM provider, use Python 3.10 to 3.12.
 
 ## Installation
 

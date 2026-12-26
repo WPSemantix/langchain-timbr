@@ -1,8 +1,8 @@
 anthropic~=2.3.0
 azure-identity~=1.27.0
 cryptography~=50.0.2
-databricks-langchain~=0.22.0
-databricks-sdk~=0.158.0
+databricks-langchain~=0.22.0; python_version < "3.14"
+databricks-sdk~=0.158.0; python_version < "3.14"
 google-cloud-aiplatform>=2.7.0
 langchain~=1.4.7
 langchain-anthropic~=1.7.7
@@ -18,7 +18,8 @@ langgraph-checkpoint~=4.3.1
 openai~=3.41.0
 opentelemetry-api~=1.45.2; python_version < "3.12"
 opentelemetry-sdk~=1.45.2; python_version < "3.12"
-pyarrow~=25.0.1
+pyarrow~=25.0.1; python_version < "3.14"
+pyarrow>=23.0.1,<26; python_version >= "3.14"
 pydantic~=2.14.1
 pyOpenSSL~=26.4.0
 pytest~=9.2.0
