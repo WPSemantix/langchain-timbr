@@ -166,6 +166,23 @@ _DEPRECATED_MECHANISM_MESSAGE = (
 _RESULT_LABEL_RE = re.compile(r"\bresult\s+([AB])\b", re.IGNORECASE)
 
 
+# Sent with the expected answer: without it the judge grades the SQL and overlooks a wrong value.
+_COMPARE_WITH_EXPECTED_ANSWER = (
+    "The expected answer is known to be correct. Base the assessment on whether the generated answer and "
+    "executed result agree with it: a different answer is incorrect, even when the SQL looks right, and a "
+    "partly matching one is partial. Ignore differences in wording, number formatting and rounding.\n"
+    "The same items and values in a different order are never incorrect:\n"
+    "- correct, when the question does not explicitly ask for sorting (\"top 3\" alone does not)\n"
+    "- correct, when only items with equal values are swapped (e.g. A 9, B 5, C 5 and A 9, C 5, B 5)\n"
+    "- partial, when the question explicitly asks for sorting (e.g. \"highest first\", \"sorted by\") and the "
+    "executed result is not sorted that way"
+)
+_EXPECTED_ANSWER_AS_GUIDE = (
+    "The expected answer is known to be correct. The candidate SQL was not executed, so its result is unknown: "
+    "use the expected answer only as a guide to what the query should return."
+)
+
+
 def _warn_deprecated_mechanism(name: str, stacklevel: int = 3) -> None:
     warnings.warn(
         _DEPRECATED_MECHANISM_MESSAGE.format(name=name),
@@ -205,7 +222,8 @@ class BenchmarkScorer:
       which set came from the agent.
     * Otherwise (``generate_sql_only`` execution, no ``correct_sql``, or the
       expected query failed) the judge evaluates the candidate SQL against the
-      question, alongside the reference SQL when one exists.
+      question, alongside the reference SQL when one exists. When there is an
+      ``expected_answer``, the judge also compares the agent's answer and rows with it.
     """
 
     def __init__(
@@ -258,10 +276,10 @@ class BenchmarkScorer:
         """
         Score a single benchmark result.
 
-        ``answer`` and ``expected_answer`` are accepted for compatibility; the judge
-        evaluates result rows or SQL, never answer text.
-
         Args:
+            answer: The agent's answer text; judged only against ``expected_answer``.
+            expected_answer: The known correct answer. Used when there are no
+                ``expected_rows`` to compare with.
             expected_rows: Rows returned by ``correct_sql``; ``None`` when unavailable.
             expected_rows_error: Why ``correct_sql`` could not be executed, if it failed.
 
@@ -286,23 +304,39 @@ class BenchmarkScorer:
         if self.llm is None:
             return _error_result("No LLM is configured for the benchmark judge")
 
+        has_expected_answer = expected_answer not in (None, "")
+        basis = "the question and the expected answer" if has_expected_answer else "the question"
         try:
             if execution_mode == "full" and expected_rows is not None:
                 verdict = self._judge_results_blind(question, generated_rows or [], expected_rows)
                 if verdict is not None:
                     return verdict
-                note = "The results judge prompt is unavailable, so the SQL was judged against the question."
+                note = f"The results judge prompt is unavailable, so the SQL was judged against {basis}."
             elif execution_mode == "full" and expected_rows_error:
                 note = (
                     f"The reference SQL failed to execute ({expected_rows_error}), "
-                    "so the SQL was judged against the question."
+                    f"so the SQL was judged against {basis}."
                 )
             elif execution_mode == "full":
-                note = "No reference SQL was provided, so the SQL was judged against the question."
+                note = f"No reference SQL was provided, so the SQL was judged against {basis}."
             else:
                 note = ""
 
-            verdict = self._judge_sql(question, generated_sql, expected_sql)
+            answer_context = expected_answer_context = ""
+            if has_expected_answer:
+                instruction = _EXPECTED_ANSWER_AS_GUIDE
+                if execution_mode == "full":
+                    instruction = _COMPARE_WITH_EXPECTED_ANSWER
+                    rows = generated_rows or []
+                    answer_context = (
+                        f"**Generated Answer:**\n{answer or '(no answer generated)'}\n\n"
+                        f"**Executed Result** ({len(rows)} rows):\n```json\n{_rows_to_json(rows)}\n```\n\n"
+                    )
+                expected_answer_context = f"**Expected Answer:**\n{expected_answer}\n\n{instruction}\n\n"
+
+            verdict = self._judge_sql(
+                question, generated_sql, expected_sql, answer_context, expected_answer_context
+            )
             if note:
                 verdict["reasoning"] = f"{verdict['reasoning']} ({note})".strip()
             return verdict
@@ -367,8 +401,10 @@ class BenchmarkScorer:
         question: str,
         generated_sql: str,
         expected_sql: Optional[str],
+        answer_context: str = "",
+        expected_answer_context: str = "",
     ) -> Dict[str, Any]:
-        """Judge the candidate SQL against the question (and the reference SQL, when given)."""
+        """Judge the candidate SQL against the question (and the reference SQL / expected answer, when given)."""
         if self._sql_prompt_template is None:
             self._sql_prompt_template = get_benchmark_judge_prompt_template(
                 conn_params=self.conn_params
@@ -380,9 +416,9 @@ class BenchmarkScorer:
         messages = self._sql_prompt_template.format_messages(
             question=question,
             generated_sql=generated_sql,
-            answer_context="",
+            answer_context=answer_context,
             expected_sql_context=expected_sql_context,
-            expected_answer_context="",
+            expected_answer_context=expected_answer_context,
         )
         assessment, reasoning = self._ask_judge(messages)
         return {
@@ -541,10 +577,11 @@ def run_benchmark(
               When ``correct_sql`` is given it is executed too, and the LLM judge
               compares the two JSON row sets blind. Without ``correct_sql`` (or
               when it fails to execute) the judge evaluates the SQL against the
-              question.
+              question, and the agent's answer and rows against
+              ``expected_answer`` when it is given.
             * ``"generate_sql_only"`` – use GenerateTimbrSqlChain to generate
               SQL without executing it. The LLM judge evaluates the SQL against
-              the question, alongside ``correct_sql`` when it is given.
+              the question, alongside ``correct_sql`` / ``expected_answer`` when given.
 
     Returns:
         A dictionary with one entry per question ID (matching the input *queries*

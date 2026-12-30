@@ -338,6 +338,77 @@ class TestBenchmarkScorer:
         scorer.score_result(question="q", generated_sql="SELECT 1", execution_mode="generate_sql_only")
         assert judge.sql_template.format_messages.call_args.kwargs["expected_sql_context"] == ""
 
+    # -- Expected answer (no expected rows to compare) ------------------------
+
+    def test_expected_answer_is_judged_against_answer_and_rows(self, judge):
+        judge.llm.return_value = '{"assessment": "incorrect", "reasoning": "Expected 42, got 7."}'
+        scorer = self._make_scorer(judge.llm)
+        result = scorer.score_result(
+            question="How many active policies?",
+            generated_sql="SELECT COUNT(*) FROM Policy",
+            answer="There are 7 policies.",
+            generated_rows=[{"cnt": 7}],
+            expected_answer="42",
+        )
+        kwargs = judge.sql_template.format_messages.call_args.kwargs
+        assert "42" in kwargs["expected_answer_context"]
+        assert "a different answer is incorrect, even when the SQL looks right" in kwargs["expected_answer_context"]
+        assert "in a different order are never incorrect" in kwargs["expected_answer_context"]
+        assert "There are 7 policies." in kwargs["answer_context"]
+        assert json.dumps([{"cnt": 7}]) in kwargs["answer_context"]
+        assert kwargs["expected_sql_context"] == ""
+        judge.results_template.format_messages.assert_not_called()
+        assert result["assessment"] == "incorrect"
+        assert result["scoring_method"] == "llm_judge"
+        assert "judged against the question and the expected answer" in result["reasoning"]
+
+    def test_expected_answer_zero_is_not_treated_as_missing(self, judge):
+        scorer = self._make_scorer(judge.llm)
+        scorer.score_result(question="q", generated_sql="SELECT 1", generated_rows=[{"a": 0}], expected_answer=0)
+        assert "0" in judge.sql_template.format_messages.call_args.kwargs["expected_answer_context"]
+
+    @pytest.mark.parametrize("expected_answer", [None, ""])
+    def test_without_expected_answer_the_answer_is_not_judged(self, judge, expected_answer):
+        scorer = self._make_scorer(judge.llm)
+        result = scorer.score_result(
+            question="q", generated_sql="SELECT 1", answer="There are 7 policies.",
+            generated_rows=[{"a": 7}], expected_answer=expected_answer,
+        )
+        kwargs = judge.sql_template.format_messages.call_args.kwargs
+        assert kwargs["answer_context"] == ""
+        assert kwargs["expected_answer_context"] == ""
+        assert "expected answer" not in result["reasoning"]
+
+    def test_expected_answer_is_used_when_expected_sql_fails(self, judge):
+        scorer = self._make_scorer(judge.llm)
+        scorer.score_result(
+            question="q", generated_sql="SELECT 1", generated_rows=[{"a": 1}],
+            expected_sql="SELECT broken", expected_rows_error="Syntax error", expected_answer="42",
+        )
+        kwargs = judge.sql_template.format_messages.call_args.kwargs
+        assert "SELECT broken" in kwargs["expected_sql_context"]
+        assert "42" in kwargs["expected_answer_context"]
+
+    def test_sql_only_mode_sends_expected_answer_and_says_nothing_was_executed(self, judge):
+        scorer = self._make_scorer(judge.llm)
+        scorer.score_result(
+            question="q", generated_sql="SELECT 1", expected_answer="42", execution_mode="generate_sql_only",
+        )
+        kwargs = judge.sql_template.format_messages.call_args.kwargs
+        assert "42" in kwargs["expected_answer_context"]
+        assert "not executed" in kwargs["expected_answer_context"]
+        assert kwargs["answer_context"] == ""
+
+    def test_expected_rows_take_precedence_over_expected_answer(self, judge):
+        """The blind row comparison stays blind: the expected answer is not part of it."""
+        scorer = self._make_scorer(judge.llm)
+        scorer.score_result(
+            question="q", generated_sql="SELECT 1", generated_rows=[{"a": 1}],
+            expected_rows=[{"a": 1}], expected_answer="42",
+        )
+        assert "42" not in json.dumps(judge.results_template.format_messages.call_args.kwargs)
+        judge.sql_template.format_messages.assert_not_called()
+
     # -- Judge output handling ------------------------------------------------
 
     def test_invalid_json_is_sent_back_for_correction(self, judge):
@@ -543,6 +614,19 @@ class TestRunBenchmark:
         judge.connector.run_query.assert_not_called()
         judge.sql_template.format_messages.assert_called_once()
         assert "No reference SQL was provided" in results["Q1"]["score_reasoning"]
+
+    @patch("langchain_timbr.utils.benchmark.create_timbr_sql_agent")
+    @patch("langchain_timbr.utils.benchmark.get_timbr_agent_options")
+    def test_question_with_only_expected_answer_judges_the_answer(self, mock_get_options, mock_create_agent, judge):
+        self._run(
+            mock_get_options, mock_create_agent,
+            queries={"Q1": {"question": "How many?", "expected_answer": "57"}},
+        )
+        judge.connector.run_query.assert_not_called()
+        kwargs = judge.sql_template.format_messages.call_args.kwargs
+        assert "57" in kwargs["expected_answer_context"]
+        assert "There are 42 policies." in kwargs["answer_context"]
+        assert json.dumps([{"count": 42}]) in kwargs["answer_context"]
 
     @patch("langchain_timbr.utils.benchmark.create_timbr_sql_agent")
     @patch("langchain_timbr.utils.benchmark.get_timbr_agent_options")
