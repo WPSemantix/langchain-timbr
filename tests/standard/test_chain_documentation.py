@@ -1,5 +1,6 @@
 """Tests for chain documentation and examples."""
 import inspect
+from unittest.mock import patch
 
 from langchain_timbr import (
     IdentifyTimbrConceptChain,
@@ -117,50 +118,45 @@ class TestChainDocumentation:
 class TestChainExamples:
     """Test chain usage examples and patterns."""
     
-    def test_chain_configuration_examples(self, llm, config):
-        """Test various chain configuration examples."""
+    @patch("langchain_timbr.utils.chain_logger._dispatch")
+    @patch("langchain_timbr.langchain.execute_timbr_query_chain.run_query")
+    @patch("langchain_timbr.langchain.execute_timbr_query_chain.generate_sql")
+    def test_chain_configuration_examples(
+        self, mock_generate_sql, mock_run_query, mock_dispatch, mock_llm, minimal_config
+    ):
+        """Test various chain configuration examples (no Timbr server or LLM is called)."""
+        mock_generate_sql.return_value = {
+            "sql": "SELECT COUNT(1) AS total FROM dtimbr.orders", "concept": "orders", "schema": "dtimbr",
+            "is_sql_valid": True, "error": None, "usage_metadata": {},
+        }
+        mock_run_query.return_value = [{"total": 5}]
+        basic = {
+            "llm": mock_llm,
+            "url": minimal_config["timbr_url"],
+            "token": minimal_config["timbr_token"],
+            "ontology": minimal_config["timbr_ontology"],
+        }
         configurations = [
             # Basic configuration
-            {
-                "llm": llm,
-                "url": config["timbr_url"],
-                "token": config["timbr_token"],
-                "ontology": config["timbr_ontology"]
-            },
+            basic,
             # Configuration with SSL verification
-            {
-                "llm": llm,
-                "url": config["timbr_url"],
-                "token": config["timbr_token"],
-                "ontology": config["timbr_ontology"],
-                "verify_ssl": True
-            },
+            {**basic, "verify_ssl": True},
             # Configuration with additional options
-            {
-                "llm": llm,
-                "url": config["timbr_url"],
-                "token": config["timbr_token"],
-                "ontology": config["timbr_ontology"],
-                "verify_ssl": config["verify_ssl"],
-                "should_validate_sql": True
-            }
+            {**basic, "verify_ssl": False, "should_validate_sql": True},
         ]
         
-        for i, config_dict in enumerate(configurations):
-            try:
-                # Test that each configuration works
-                chain = ExecuteTimbrQueryChain(**config_dict)
-                
-                # Test basic functionality
-                result = chain.invoke({"prompt": "Count all orders"})
-                assert isinstance(result, dict)
-                
-            except Exception as e:
-                # Allow connection and parameter errors
-                error_msg = str(e).lower()
-                valid_errors = ['connection', 'network', 'timeout', 'unreachable', 
-                               'parameter', 'argument', 'missing']
-                assert any(keyword in error_msg for keyword in valid_errors)
+        for config_dict in configurations:
+            chain = ExecuteTimbrQueryChain(**config_dict)
+            result = chain.invoke({"prompt": "Count all orders"})
+            assert result["rows"] == [{"total": 5}]
+            
+            # The configuration reaches the query
+            conn_params = mock_generate_sql.call_args.args[2]
+            for option in ("url", "token", "ontology"):
+                assert conn_params[option] == config_dict[option]
+            assert conn_params["verify_ssl"] is config_dict.get("verify_ssl", True)
+            if "should_validate_sql" in config_dict:
+                assert mock_generate_sql.call_args.kwargs["should_validate_sql"] is True
     
     def test_error_handling_examples(self, llm):
         """Test error handling examples."""

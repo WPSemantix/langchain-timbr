@@ -63,7 +63,7 @@ class TestAzureOpenAIModel:
     def skip_test_azure_inference(self, llm, config):
         """Test Azure inference with ExecuteTimbrQueryChain using GPT-4o."""
         timbr_token = ""
-        host = "https://demo-env.timbr.ai/"
+        host = config["timbr_url"]
         ontology = "bom_1_new"
 
         AZURE_LLM_ENDPOINT = ""
