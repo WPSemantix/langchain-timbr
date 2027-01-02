@@ -1,6 +1,7 @@
 anthropic~=2.3.0
 azure-identity~=1.27.0
-cryptography~=51.0.1
+cryptography~=50.0.2; python_version < "3.11"
+cryptography~=51.0.1; python_version >= "3.11"
 databricks-langchain~=0.22.0
 databricks-sdk~=0.158.0
 google-cloud-aiplatform>=2.7.0
