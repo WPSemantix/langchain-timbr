@@ -18,7 +18,8 @@ langgraph-checkpoint~=4.3.1
 openai~=3.41.0
 opentelemetry-api~=1.45.2; python_version < "3.12"
 opentelemetry-sdk~=1.45.2; python_version < "3.12"
-pyarrow~=27.0.0
+pyarrow~=25.0.1; python_version < "3.11"
+pyarrow~=27.0.0; python_version >= "3.11"
 pydantic~=2.14.1
 pyOpenSSL~=26.5.1
 pytest~=9.2.0
