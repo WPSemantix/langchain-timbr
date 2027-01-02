@@ -4,7 +4,7 @@ from langchain_core.language_models.llms import LLM
 from langgraph.graph import StateGraph, END
 
 from .utils.general import to_boolean, to_integer
-from .utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
+from .utils.timbr_auth import resolve_jwt_settings, resolve_timbr_auth, resolve_conn_params_auth
 from .llm_wrapper.llm_wrapper import LlmWrapper
 from .utils.timbr_utils import get_ontologies, get_concepts
 from .langchain import IdentifyTimbrConceptChain, GenerateTimbrSqlChain, ValidateTimbrSqlChain, ExecuteTimbrQueryChain, create_timbr_sql_agent
@@ -34,7 +34,7 @@ class TimbrLlmConnector:
         ontology: Optional[str] = config.ontology,
         max_limit: Optional[int] = config.llm_default_limit,
         verify_ssl: Optional[bool] = True,
-        is_jwt: Optional[bool] = False,
+        is_jwt: Optional[bool] = None,
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
     ):
@@ -45,8 +45,8 @@ class TimbrLlmConnector:
         :param llm: An LLM instance or a function that takes a prompt string and returns the LLM’s response
         :param max_limit: Maximum number of rows to return
         :param verify_ssl: Whether to verify SSL certificates (default is True).
-        :param is_jwt: Whether to use JWT authentication (default is False).
-        :param jwt_tenant_id: Tenant ID for JWT authentication (if applicable).
+        :param is_jwt: Whether the token is a JWT (optional, defaults to the IS_JWT environment variable). Pass False for a regular Timbr token when IS_JWT is set.
+        :param jwt_tenant_id: Tenant ID of the JWT, for multi-tenant environments (optional, defaults to the JWT_TENANT_ID environment variable when the token is a JWT).
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
 
         ## Example
@@ -85,8 +85,7 @@ class TimbrLlmConnector:
         self.ontology = ontology
         self.max_limit = to_integer(max_limit)
         self.verify_ssl = to_boolean(verify_ssl)
-        self.is_jwt = to_boolean(is_jwt)
-        self.jwt_tenant_id = jwt_tenant_id
+        self.is_jwt, self.jwt_tenant_id = resolve_jwt_settings(is_jwt, jwt_tenant_id)
         # A JWT is exchanged for the caller's Timbr token, which is used from here on
         self.token, self.is_jwt = resolve_timbr_auth(self.url, self.token, self.is_jwt, self.jwt_tenant_id, self.verify_ssl)
         self.conn_params = resolve_conn_params_auth(conn_params or {}, self.url, self.jwt_tenant_id, self.verify_ssl)

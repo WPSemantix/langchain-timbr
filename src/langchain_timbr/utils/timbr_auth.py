@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 import requests
 
 from .. import config
+from .general import to_boolean
 from .timbr_utils import run_query
 
 _AAD_TOKEN_URL = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
@@ -36,6 +37,7 @@ def exchange_jwt(url: str, jwt: str, jwt_tenant_id: Optional[str] = None, verify
             raise ValueError(
                 "Timbr rejected the JWT token. Check that it is valid, not expired, issued for the "
                 "audience the Timbr server expects, and that jwt_tenant_id matches its tenant. "
+                "If this is a regular Timbr token, unset IS_JWT or pass is_jwt=False. "
                 f"Server response: {message}"
             ) from e
         raise ValueError(f"Failed to exchange the JWT token for a Timbr token (SHOW TOKEN): {message}") from e
@@ -69,6 +71,22 @@ def _spn_timbr_token(url: str, tenant_id: str, client_id: str, client_secret: st
             f"(HTTP {response.status_code}): {body.get('error')}: {body.get('error_description')}"
         )
     return exchange_jwt(url, body["access_token"], tenant_id, verify_ssl)
+
+
+def resolve_jwt_settings(is_jwt: Optional[bool], jwt_tenant_id: Optional[str]) -> Tuple[bool, Optional[str]]:
+    """``(is_jwt, jwt_tenant_id)`` with ``IS_JWT`` / ``JWT_TENANT_ID`` filled in for what was not passed.
+
+    Only ``None`` means "not passed". A chain hands its already exchanged token to
+    the chains it builds with ``is_jwt=False``; reading the environment there would
+    exchange a Timbr token as if it were a JWT.
+
+    The tenant default applies to a JWT only: ``JWT_TENANT_ID`` is also set for
+    service principals, and the tenant is part of the metadata cache identity.
+    """
+    is_jwt = config.is_jwt if is_jwt is None else to_boolean(is_jwt)
+    if jwt_tenant_id is None and is_jwt:
+        jwt_tenant_id = config.jwt_tenant_id or None
+    return is_jwt, jwt_tenant_id
 
 
 def resolve_timbr_auth(
