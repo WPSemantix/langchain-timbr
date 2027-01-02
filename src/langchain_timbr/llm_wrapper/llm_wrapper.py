@@ -1,11 +1,49 @@
+import importlib.util
+import os
 from enum import Enum
 from typing import Optional
-from langchain.llms.base import LLM
+from langchain_core.language_models.llms import LLM
 from pydantic import Field
 
 from .timbr_llm_wrapper import TimbrLlmWrapper
 from ..utils.general import is_llm_type, is_support_temperature, get_supported_models, parse_additional_params, pop_param_value
 from .. import config
+
+# Cache of dynamically loaded custom LLM modules keyed by absolute file path.
+_custom_llm_module_cache = {}
+
+
+def _load_custom_llm_module(custom_llm_path):
+  if not os.path.exists(custom_llm_path):
+    raise FileNotFoundError(f"custom_llm_path file not found: {custom_llm_path}")
+  cache_key = os.path.abspath(custom_llm_path)
+  custom_module = _custom_llm_module_cache.get(cache_key)
+  if custom_module is None:
+    spec = importlib.util.spec_from_file_location("custom_llm_module", custom_llm_path)
+    custom_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(custom_module)
+    if not hasattr(custom_module, 'get_llm'):
+      raise AttributeError(f"function get_llm not found in {custom_llm_path}")
+    _custom_llm_module_cache[cache_key] = custom_module
+  return custom_module
+
+# Client-timeout parameter in every spelling LangChain exposes for the providers
+# that accept one. Only clients built here get a default; an LLM the caller
+# constructed is theirs, and is passed through untouched.
+_TIMEOUT_PARAM_ALIASES = ('timeout', 'request_timeout', 'default_request_timeout')
+
+
+def _apply_default_llm_timeout(params):
+  """Bound the socket at LLM_TIMEOUT unless the caller already chose a timeout.
+
+  Without it the OpenAI and Anthropic SDKs fall back to their own 600s default, so
+  a hung call holds a pool worker for eight minutes after the caller gave up.
+  """
+  if any(params.get(name) is not None for name in _TIMEOUT_PARAM_ALIASES):
+    return params
+  params['timeout'] = config.llm_timeout
+  return params
+
 
 class LlmTypes(Enum):
   OpenAI = 'openai-chat'
@@ -17,6 +55,13 @@ class LlmTypes(Enum):
   VertexAI = 'chat-vertexai'
   Bedrock = 'amazon_bedrock_converse_chat'
   Timbr = 'timbr'
+
+
+def _text_parts(content: list) -> str:
+  return "".join(
+    part.get("text", "") if isinstance(part, dict) else str(part)
+    for part in content
+  )
 
 
 class LlmWrapper(LLM):
@@ -47,10 +92,20 @@ class LlmWrapper(LLM):
       selected_llm_type = llm_type or config.llm_type
       selected_api_key = api_key or config.llm_api_key or config.llm_client_secret
       selected_model = model or config.llm_model
-      selected_additional_params = llm_params.pop('additional_params', None)
+      selected_additional_params = llm_params.pop('additional_params', llm_params)
 
       # Parse additional parameters from init params or config and merge with provided params
-      default_additional_params = parse_additional_params(selected_additional_params or config.llm_additional_params or {})
+      same_llm_type = (
+      config.llm_type is not None
+      and llm_type is not None
+      and config.llm_type.casefold() == llm_type.casefold()
+      )
+
+      default_additional_params = parse_additional_params(
+          selected_additional_params
+          if selected_additional_params
+          else config.llm_additional_params if same_llm_type else {}
+      )
       additional_llm_params = {**default_additional_params, **llm_params}
       
       # Validation: Ensure we have the required parameters
@@ -77,6 +132,16 @@ class LlmWrapper(LLM):
     if "temperature" not in llm_params:
       if config.llm_temperature is not None and is_support_temperature(llm_type, llm_model):
         llm_params["temperature"] = config.llm_temperature
+    
+    # Normalize llm_* prefixed parameters by removing the prefix
+    llm_prefixed_keys = [key for key in llm_params.keys() if key.startswith('llm_')]
+    for key in llm_prefixed_keys:
+      normalized_key = key[4:]  # Remove 'llm_' prefix
+      if normalized_key not in llm_params:  # Only set if not already present
+        llm_params[normalized_key] = llm_params.pop(key)
+      else:
+        llm_params.pop(key)  # Remove the prefixed version
+    
     return llm_params
 
   def _try_build_vertexai_credentials(self,params, api_key):
@@ -152,6 +217,7 @@ class LlmWrapper(LLM):
       from langchain_openai import ChatOpenAI as OpenAI
       llm_model = model or "gpt-4o-2024-11-20"
       params = self._add_temperature(LlmTypes.OpenAI.name, llm_model, **llm_params)
+      params = _apply_default_llm_timeout(params)
       return OpenAI(
         openai_api_key=api_key,
         model_name=llm_model,
@@ -161,6 +227,7 @@ class LlmWrapper(LLM):
       from langchain_anthropic import ChatAnthropic as Claude
       llm_model = model or "claude-3-5-sonnet-20241022"
       params = self._add_temperature(LlmTypes.Anthropic.name, llm_model, **llm_params)
+      params = _apply_default_llm_timeout(params)
       return Claude(
         anthropic_api_key=api_key,
         model=llm_model,
@@ -170,12 +237,18 @@ class LlmWrapper(LLM):
       from langchain_google_genai import ChatGoogleGenerativeAI
       llm_model = model or "gemini-2.0-flash-exp"
       params = self._add_temperature(LlmTypes.Google.name, llm_model, **llm_params)
+      params = _apply_default_llm_timeout(params)
       return ChatGoogleGenerativeAI(
         google_api_key=api_key,
         model=llm_model,
         **params,
       )
     elif is_llm_type(llm_type, LlmTypes.Timbr):
+      params = self._add_temperature(LlmTypes.Timbr.name, model, **llm_params)
+      custom_llm_path = pop_param_value(params, ['custom_llm_path'])
+      if custom_llm_path:
+        custom_module = _load_custom_llm_module(custom_llm_path)
+        return custom_module.get_llm(api_key, **params)
       return TimbrLlmWrapper(
         api_key=api_key,
         **params,
@@ -195,15 +268,16 @@ class LlmWrapper(LLM):
       from langchain_openai import AzureChatOpenAI
       llm_model = model or "gpt-4o-2024-11-20"
       params = self._add_temperature(LlmTypes.AzureOpenAI.name, llm_model, **llm_params)
+      params = _apply_default_llm_timeout(params)
 
-      azure_endpoint = pop_param_value(params, ['azure_endpoint', 'llm_endpoint'], default=config.llm_endpoint)
-      azure_api_version = pop_param_value(params, ['azure_api_version', 'llm_api_version'], default=config.llm_api_version)
+      azure_endpoint = pop_param_value(params, ['azure_endpoint', 'llm_endpoint', 'endpoint'], default=config.llm_endpoint)
+      azure_api_version = pop_param_value(params, ['azure_api_version', 'llm_api_version', 'api_version'], default=config.llm_api_version)
 
-      azure_client_id = pop_param_value(params, ['azure_client_id', 'llm_client_id'], default=config.llm_client_id)
-      azure_tenant_id = pop_param_value(params, ['azure_tenant_id', 'llm_tenant_id'], default=config.llm_tenant_id)
+      azure_client_id = pop_param_value(params, ['azure_client_id', 'llm_client_id', 'client_id'], default=config.llm_client_id)
+      azure_tenant_id = pop_param_value(params, ['azure_tenant_id', 'llm_tenant_id', 'tenant_id'], default=config.llm_tenant_id)
       if azure_tenant_id and azure_client_id:
         from azure.identity import ClientSecretCredential, get_bearer_token_provider
-        azure_client_secret = pop_param_value(params, ['azure_client_secret', 'llm_client_secret'], default=api_key)
+        azure_client_secret = pop_param_value(params, ['azure_client_secret', 'llm_client_secret', 'client_secret'], default=api_key)
         scope = pop_param_value(params, ['azure_scope', 'llm_scope', 'scope'], default=config.llm_scope)
         credential = ClientSecretCredential(
           tenant_id=azure_tenant_id,
@@ -242,6 +316,7 @@ class LlmWrapper(LLM):
       from langchain_google_vertexai import ChatVertexAI
       llm_model = model or "gemini-2.5-flash-lite"
       params = self._add_temperature(LlmTypes.VertexAI.name, llm_model, **llm_params)
+      params = _apply_default_llm_timeout(params)
 
       project = pop_param_value(params, ['vertex_project', 'llm_project', 'project'])
       if project:
@@ -255,21 +330,47 @@ class LlmWrapper(LLM):
       )
     elif is_llm_type(llm_type, LlmTypes.Bedrock):
       from langchain_aws import ChatBedrockConverse
-      llm_model = model or "openai.gpt-oss-20b-1:0"
+      llm_model = model or "anthropic.claude-3-5-sonnet-20241022-v2:0"
       params = self._add_temperature(LlmTypes.Bedrock.name, llm_model, **llm_params)
 
       aws_region = pop_param_value(params, ['aws_region', 'llm_region', 'region'])
       if aws_region:
         params['region_name'] = aws_region
+
       aws_access_key_id = pop_param_value(params, ['aws_access_key_id', 'llm_access_key_id', 'access_key_id'])
       if aws_access_key_id:
         params['aws_access_key_id'] = aws_access_key_id
+
       aws_secret_access_key = pop_param_value(params, ['aws_secret_access_key', 'llm_secret_access_key', 'secret_access_key'], default=api_key)
       if aws_secret_access_key:
         params['aws_secret_access_key'] = aws_secret_access_key
+
       aws_session_token = pop_param_value(params, ['aws_session_token', 'llm_session_token', 'session_token'])
       if aws_session_token:
         params['aws_session_token'] = aws_session_token
+
+      endpoint_url = pop_param_value(params, ['endpoint_url', 'llm_endpoint', 'endpoint', 'base_url'])
+      if endpoint_url:
+        params['endpoint_url'] = endpoint_url
+
+      credentials_profile_name = pop_param_value(params, ['credentials_profile_name', 'profile_name', 'profile'])
+      if credentials_profile_name:
+        params['credentials_profile_name'] = credentials_profile_name
+
+      # provider is a ChatBedrockConverse field used for routing/streaming detection.
+      # For non-ARN model IDs it is inferred from the model ID automatically; only
+      # pass it explicitly when the model is an ARN (where it cannot be inferred).
+      provider = pop_param_value(params, ['provider', 'bedrock_provider', 'llm_provider'])
+      if provider and llm_model.startswith('arn:'):
+        params['provider'] = provider
+
+      # botocore defaults read_timeout to 60s, shorter than LLM_TIMEOUT, which cuts
+      # off legitimately slow generations. A caller-supplied Config is left as given:
+      # botocore always populates read_timeout, so an explicit 60 is indistinguishable
+      # from the default and we cannot tell whether the caller meant it.
+      if params.get('config') is None:
+        from botocore.config import Config as BotoConfig
+        params['config'] = BotoConfig(read_timeout=config.llm_timeout)
 
       return ChatBedrockConverse(
         model=llm_model,
@@ -294,9 +395,9 @@ class LlmWrapper(LLM):
         client = anthropic.Anthropic(api_key=self.client.anthropic_api_key._secret_value)
         models = [model.id for model in client.models.list()]
       elif is_llm_type(self._llm_type, LlmTypes.Google):
-        import google.generativeai as genai
-        genai.configure(api_key=self.client.google_api_key._secret_value)
-        models = [m.name.replace('models/', '') for m in genai.list_models()]
+        from google import genai
+        client = genai.Client(api_key=self.client.google_api_key._secret_value)
+        models = [m.name.replace('models/', '') for m in client.models.list()]
       elif is_llm_type(self._llm_type, LlmTypes.AzureOpenAI):
         from openai import AzureOpenAI
         # Get Azure-specific attributes from the client
@@ -388,11 +489,30 @@ class LlmWrapper(LLM):
     return sorted(models)
 
 
+  def invoke_message(self, prompt, **kwargs):
+    """Call the client and return its message, token usage included.
+
+    ``invoke`` (LangChain's ``LLM`` contract) returns only the text, which drops
+    ``usage_metadata``. Internal callers that record token usage use this instead;
+    list content (extended thinking) is flattened to its text parts.
+    """
+    response = self.client.invoke(prompt, **kwargs)
+    content = getattr(response, 'content', None)
+    if isinstance(content, list) and hasattr(response, 'model_copy'):
+      response = response.model_copy(update={"content": _text_parts(content)})
+    return response
+
+
   def _call(self, prompt, **kwargs):
-    # TODO: Remove this condition on next langchain-timbr major release
-    if is_llm_type(self._llm_type, LlmTypes.Bedrock):
-      return self.client.invoke(prompt, **kwargs)
-    return self.client(prompt, **kwargs)
+    response = self.client.invoke(prompt, **kwargs)
+    if hasattr(response, 'content'):
+      content = response.content
+      # Models with extended thinking (e.g. Claude Sonnet 5) return a list of
+      # content parts; only the text parts are the answer.
+      if isinstance(content, list):
+        content = _text_parts(content)
+      return content
+    return str(response)
 
 
   def __call__(self, prompt, **kwargs):

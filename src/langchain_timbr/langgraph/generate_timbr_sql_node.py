@@ -1,5 +1,5 @@
 from typing import Optional, Union
-from langchain.llms.base import LLM
+from langchain_core.language_models.llms import LLM
 from langgraph.graph import StateGraph
 
 from ..langchain.generate_timbr_sql_chain import GenerateTimbrSqlChain
@@ -29,14 +29,25 @@ class GenerateTimbrSqlNode:
         note: Optional[str] = '',
         db_is_case_sensitive: Optional[bool] = False,
         graph_depth: Optional[int] = 1,
+        max_graph_depth: Optional[int] = config.max_graph_depth,
         agent: Optional[str] = None,
         verify_ssl: Optional[bool] = True,
         is_jwt: Optional[bool] = False,
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
-        enable_reasoning: Optional[bool] = config.enable_reasoning,
-        reasoning_steps: Optional[int] = config.reasoning_steps,
+        enable_reasoning: Optional[bool] = None,
+        reasoning_steps: Optional[int] = None,
         debug: Optional[bool] = False,
+        enable_trace: Optional[bool] = config.enable_trace,
+        conversation_id: Optional[str] = None,
+        enable_memory: Optional[bool] = config.enable_memory,
+        memory_window_size: Optional[int] = config.memory_window_size,
+        enable_technical_context: Optional[bool] = config.enable_technical_context,
+        technical_context_mode: Optional[str] = config.technical_context_mode,
+        technical_context_max_tokens: Optional[int] = config.technical_context_max_tokens,
+        technical_context_properties: Optional[Union[list[str], str]] = None,
+        metadata_context_mode: Optional[str] = config.metadata_context_mode,
+        metadata_context_max_tokens: Optional[int] = config.metadata_context_max_tokens,
         **kwargs,
     ):
         """
@@ -64,6 +75,10 @@ class GenerateTimbrSqlNode:
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
         :param enable_reasoning: Whether to enable reasoning during SQL generation (default is False).
         :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
+        :param enable_trace: Whether to enable trace logging for this node's operations.
+        :param conversation_id: Optional conversation ID for tracking across multi-turn conversations.
+        :param enable_memory: Whether to enable conversation memory (default from TIMBR_ENABLE_MEMORY env var).
+        :param memory_window_size: Number of past conversation turns to consider (default from TIMBR_MEMORY_WINDOW_SIZE env var).
         """
         self.chain = GenerateTimbrSqlChain(
             llm=llm,
@@ -83,6 +98,7 @@ class GenerateTimbrSqlNode:
             note=note,
             db_is_case_sensitive=db_is_case_sensitive,
             graph_depth=graph_depth,
+            max_graph_depth=max_graph_depth,
             agent=agent,
             verify_ssl=verify_ssl,
             is_jwt=is_jwt,
@@ -91,9 +107,19 @@ class GenerateTimbrSqlNode:
             enable_reasoning=enable_reasoning,
             reasoning_steps=reasoning_steps,
             debug=debug,
+            enable_trace=enable_trace,
+            conversation_id=conversation_id,
+            enable_memory=enable_memory,
+            memory_window_size=memory_window_size,
+            enable_technical_context=enable_technical_context,
+            technical_context_mode=technical_context_mode,
+            technical_context_max_tokens=technical_context_max_tokens,
+            technical_context_properties=technical_context_properties,
+            metadata_context_mode=metadata_context_mode,
+            metadata_context_max_tokens=metadata_context_max_tokens,
             **kwargs,
         )
-        
+
 
     def run(self, state: StateGraph) -> dict:
         try:
@@ -101,7 +127,9 @@ class GenerateTimbrSqlNode:
         except Exception:
             prompt = state.get('prompt', None)
 
-        return self.chain.invoke({ "prompt": prompt })
+        conversation_id = state.get('conversation_id', None)
+        chain_context = state.get('chain_context', None)
+        return self.chain.invoke({"prompt": prompt, "conversation_id": conversation_id, "chain_context": chain_context})
 
 
     def __call__(self, state: dict) -> dict:

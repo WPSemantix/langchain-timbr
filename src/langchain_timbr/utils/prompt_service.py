@@ -1,7 +1,7 @@
 import requests
 from typing import Dict, Any, Optional, List, Union
-from langchain.prompts.chat import ChatPromptTemplate
-from langchain.prompts import SystemMessagePromptTemplate, HumanMessagePromptTemplate
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import SystemMessagePromptTemplate, HumanMessagePromptTemplate
 import json
 import logging
 from ..config import url as default_url, token as default_token, is_jwt, jwt_tenant_id as default_jwt_tenant_id, llm_timeout
@@ -32,6 +32,7 @@ class PromptService:
             self.is_jwt = conn_params.get('is_jwt', is_jwt)
             self.jwt_tenant_id = conn_params.get('jwt_tenant_id') or default_jwt_tenant_id
             self.timeout = conn_params.get('timeout') or llm_timeout
+            self.verify_ssl = conn_params.get('verify_ssl', True)
         else:
             # Fallback to kwargs for backward compatibility
             url_value = kwargs.get('url') or default_url
@@ -40,7 +41,10 @@ class PromptService:
             self.is_jwt = kwargs.get('is_jwt', is_jwt)
             self.jwt_tenant_id = kwargs.get('jwt_tenant_id') or default_jwt_tenant_id
             self.timeout = kwargs.get('timeout') or llm_timeout
+            self.verify_ssl = kwargs.get('verify_ssl', True)
 
+        self.reasoning = kwargs.get('reasoning', False)
+        self.after_validate = kwargs.get('after_validate', False)
     
     def _get_headers(self) -> Dict[str, str]:
         """Get headers for API requests"""
@@ -140,7 +144,8 @@ class PromptService:
             response = requests.post(
                 url,
                 headers=headers,
-                timeout=self.timeout
+                timeout=self.timeout,
+                verify=self.verify_ssl,
             )
             response.raise_for_status()
             
@@ -181,8 +186,17 @@ class PromptService:
         Returns:
             ChatPromptTemplate object
         """
-        return self._fetch_template("llm_prompts/generate_sql")
-    
+        url = "llm_prompts/generate_sql"
+
+        # The server picks the template from these flags: ?reason=true selects
+        # the post-validation variant (no 'reason' field to re-derive), and
+        # ?reasoning=true the variant used while reasoning is enabled.
+        if self.after_validate:
+            url += "?reason=true"
+        elif self.reasoning:
+            url += "?reasoning=true"
+
+        return self._fetch_template(url)
     
     def get_generate_sql_reasoning_template(self) -> ChatPromptTemplate:
         """
@@ -202,6 +216,49 @@ class PromptService:
             ChatPromptTemplate object
         """
         return self._fetch_template("llm_prompts/generate_answer")
+
+
+    def get_benchmark_judge_template(self) -> ChatPromptTemplate:
+        """
+        Get benchmark judge template from API service (cached)
+        
+        Returns:
+            ChatPromptTemplate object
+        """
+        return self._fetch_template("llm_prompts/benchmark_judge")
+
+
+    def get_benchmark_judge_results_template(self) -> ChatPromptTemplate:
+        """
+        Get the blind benchmark results judge template from API service (cached).
+
+        The judge compares two JSON row sets ("Result A" / "Result B") without
+        knowing which one came from the agent.
+
+        Returns:
+            ChatPromptTemplate object
+        """
+        return self._fetch_template("llm_prompts/benchmark_judge_results")
+
+
+    def get_memory_classifier_template(self) -> ChatPromptTemplate:
+        """
+        Get memory classifier template from API service (cached)
+        
+        Returns:
+            ChatPromptTemplate object
+        """
+        return self._fetch_template("llm_prompts/memory_classifier")
+    
+    
+    def get_memory_kb_classifier_template(self) -> ChatPromptTemplate:
+        """
+        Get combined memory + knowledge-base classifier template from API service (cached)
+        
+        Returns:
+            ChatPromptTemplate object
+        """
+        return self._fetch_template("llm_prompts/memory_kb_classifier")
     
     
     def clear_cache(self):
@@ -259,18 +316,25 @@ def get_determine_concept_prompt_template(
 
 
 def get_generate_sql_prompt_template(
-    conn_params: Optional[dict] = None
+    conn_params: Optional[dict] = None,
+    reasoning: bool = False,
+    after_validate: bool = False
 ) -> PromptTemplateWrapper:
     """
     Get generate SQL prompt template wrapper
     
     Args:
         conn_params: Connection parameters including url, token, is_jwt, and jwt_tenant_id
-        
+        reasoning: Request the variant used while reasoning is enabled
+        after_validate: Request the post-validation-retry variant, which does not
+            ask for a 'reason' the first pass already produced
+
     Returns:
         PromptTemplateWrapper for generate SQL
     """
-    prompt_service = PromptService(conn_params=conn_params)
+    prompt_service = PromptService(
+        conn_params=conn_params, reasoning=reasoning, after_validate=after_validate
+    )
     return PromptTemplateWrapper(prompt_service, "get_generate_sql_template")
 
 
@@ -304,6 +368,70 @@ def get_qa_prompt_template(
     """
     prompt_service = PromptService(conn_params=conn_params)
     return PromptTemplateWrapper(prompt_service, "get_generate_answer_template")
+
+
+def get_benchmark_judge_prompt_template(
+    conn_params: Optional[dict] = None
+) -> PromptTemplateWrapper:
+    """
+    Get benchmark judge prompt template wrapper
+    
+    Args:
+        conn_params: Connection parameters including url, token, is_jwt, and jwt_tenant_id
+
+    Returns:
+        PromptTemplateWrapper for benchmark LLM judge scoring
+    """
+    prompt_service = PromptService(conn_params=conn_params)
+    return PromptTemplateWrapper(prompt_service, "get_benchmark_judge_template")
+
+
+def get_benchmark_judge_results_prompt_template(
+    conn_params: Optional[dict] = None
+) -> PromptTemplateWrapper:
+    """
+    Get the blind benchmark results judge prompt template wrapper
+
+    Args:
+        conn_params: Connection parameters including url, token, is_jwt, and jwt_tenant_id
+
+    Returns:
+        PromptTemplateWrapper for comparing two JSON result sets blind
+    """
+    prompt_service = PromptService(conn_params=conn_params)
+    return PromptTemplateWrapper(prompt_service, "get_benchmark_judge_results_template")
+
+
+def get_memory_classifier_prompt_template(
+    conn_params: Optional[dict] = None
+) -> PromptTemplateWrapper:
+    """
+    Get memory classifier prompt template wrapper
+    
+    Args:
+        conn_params: Connection parameters including url, token, is_jwt, and jwt_tenant_id
+
+    Returns:
+        PromptTemplateWrapper for the memory follow-up classifier
+    """
+    prompt_service = PromptService(conn_params=conn_params)
+    return PromptTemplateWrapper(prompt_service, "get_memory_classifier_template")
+
+
+def get_memory_kb_classifier_prompt_template(
+    conn_params: Optional[dict] = None
+) -> PromptTemplateWrapper:
+    """
+    Get combined memory + knowledge-base classifier prompt template wrapper
+
+    Args:
+        conn_params: Connection parameters including url, token, is_jwt, and jwt_tenant_id
+
+    Returns:
+        PromptTemplateWrapper for the combined memory + KB classifier
+    """
+    prompt_service = PromptService(conn_params=conn_params)
+    return PromptTemplateWrapper(prompt_service, "get_memory_kb_classifier_template")
 
 
 # Global prompt service instance (updated signature)

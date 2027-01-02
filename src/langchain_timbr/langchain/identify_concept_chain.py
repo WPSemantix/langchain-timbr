@@ -1,13 +1,18 @@
+import logging
 from typing import Optional, Union, Dict, Any
-from langchain.chains.base import Chain
-from langchain.llms.base import LLM
+from ..utils._base_chain import Chain
+from langchain_core.language_models.llms import LLM
 
-from langchain_timbr.utils.timbr_utils import get_timbr_agent_options
+from langchain_timbr.utils.timbr_utils import get_timbr_agent_options, build_server_url
 
-from ..utils.general import parse_list, to_boolean, to_integer, validate_timbr_connection_params
+from ..utils.general import parse_list, to_boolean, to_integer, validate_timbr_connection_params, sanitize_results
+from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_llm_utils import determine_concept
 from ..llm_wrapper.llm_wrapper import LlmWrapper
 from .. import config
+from ..utils import run_control
+
+logger = logging.getLogger(__name__)
 
 
 class IdentifyTimbrConceptChain(Chain):
@@ -40,6 +45,11 @@ class IdentifyTimbrConceptChain(Chain):
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
         debug: Optional[bool] = False,
+        enable_trace: Optional[bool] = config.enable_trace,
+        conversation_id: Optional[str] = None,
+        enable_memory: Optional[bool] = config.enable_memory,
+        memory_window_size: Optional[int] = config.memory_window_size,
+        enable_ontology_questions: Optional[bool] = config.enable_ontology_questions,
         **kwargs,
     ):
         """
@@ -59,6 +69,8 @@ class IdentifyTimbrConceptChain(Chain):
         :param is_jwt: Whether to use JWT authentication (default is False).
         :param jwt_tenant_id: JWT tenant ID for multi-tenant environments (required when is_jwt=True).
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
+        :param enable_trace: Whether to enable trace logging for this chain's operations (default is False).
+        :param conversation_id: Optional conversation ID to associate with this chain's execution for tracking and logging in multi-turn conversations.
         :param kwargs: Additional arguments to pass to the base
         
         ## Example
@@ -99,15 +111,17 @@ class IdentifyTimbrConceptChain(Chain):
         
         self._url = url if url is not None else config.url
         self._token = token if token is not None else config.token
+        self._verify_ssl = to_boolean(verify_ssl)
+        self._is_jwt = to_boolean(is_jwt)
+        self._jwt_tenant_id = jwt_tenant_id
+        # A JWT is exchanged for the caller's Timbr token, which is used from here on
+        self._token, self._is_jwt = resolve_timbr_auth(self._url, self._token, self._is_jwt, self._jwt_tenant_id, self._verify_ssl)
         
         # Validate required parameters
         validate_timbr_connection_params(self._url, self._token)
         
-        self._verify_ssl = to_boolean(verify_ssl)
-        self._is_jwt = to_boolean(is_jwt)
-        self._jwt_tenant_id = jwt_tenant_id
         self._debug = to_boolean(debug)
-        self._conn_params = conn_params or {}
+        self._conn_params = resolve_conn_params_auth(conn_params or {}, self._url, self._jwt_tenant_id, self._verify_ssl)
 
         self._agent = agent
         if self._agent:
@@ -121,8 +135,12 @@ class IdentifyTimbrConceptChain(Chain):
             self._should_validate = to_boolean(agent_options.get("should_validate")) if "should_validate" in agent_options else False
             self._retries = to_integer(agent_options.get("retries") if "retries" in agent_options else retries)
             self._note = agent_options.get("note") if "note" in agent_options else ''
-            if note:
+            if note and note != self._note:
                 self._note = ((self._note + '\n') if self._note else '') + note
+            self._enable_trace = to_boolean(agent_options.get("enable_trace")) if "enable_trace" in agent_options else to_boolean(enable_trace)
+            self._enable_memory = to_boolean(agent_options.get("enable_memory")) if "enable_memory" in agent_options else to_boolean(enable_memory)
+            self._memory_window_size = to_integer(agent_options.get("memory_window_size")) if "memory_window_size" in agent_options else to_integer(memory_window_size)
+            self._enable_ontology_questions = to_boolean(agent_options.get("enable_ontology_questions")) if "enable_ontology_questions" in agent_options else to_boolean(enable_ontology_questions)
         else:
             self._ontology = ontology if ontology is not None else config.ontology
             self._concepts_list = parse_list(concepts_list)
@@ -132,7 +150,14 @@ class IdentifyTimbrConceptChain(Chain):
             self._should_validate = to_boolean(should_validate)
             self._retries = to_integer(retries)
             self._note = note
-        
+            self._enable_trace = to_boolean(enable_trace)
+            self._enable_memory = to_boolean(enable_memory)
+            self._memory_window_size = to_integer(memory_window_size)
+            self._enable_ontology_questions = to_boolean(enable_ontology_questions)
+
+        self._enable_logging = self._enable_trace
+        self._conversation_id = conversation_id
+
 
     @property
     def usage_metadata_key(self) -> str:
@@ -141,13 +166,27 @@ class IdentifyTimbrConceptChain(Chain):
 
     @property
     def input_keys(self) -> list:
-        return ["prompt"]
+        return ["prompt", "conversation_id"]
 
 
     @property
     def output_keys(self) -> list:
-        return ["schema", "concept", "concept_metadata", self.usage_metadata_key]
+        base = [
+            "ontology",
+            "schema",
+            "concept",
+            "concept_metadata",
+            "identify_concept_reason",
+            "error",
+            self.usage_metadata_key,
+            "conversation_id",
+        ]
+        return list(dict.fromkeys(self.input_keys + base))
 
+
+    def _refresh_ontology_version(self) -> None:
+        """Refresh the ontology version once per question."""
+        self._refresh_version_for(self._get_conn_params())
 
     def _get_conn_params(self) -> dict:
         return {
@@ -162,23 +201,151 @@ class IdentifyTimbrConceptChain(Chain):
 
 
     def _call(self, inputs: Dict[str, Any], run_manager=None) -> Dict[str, str]:
-        prompt = inputs["prompt"]
-        res = determine_concept(
-            question=prompt,
-            llm=self._llm,
-            conn_params=self._get_conn_params(),
-            concepts_list=self._concepts_list,
-            views_list=self._views_list,
-            include_logic_concepts=self._include_logic_concepts,
-            include_tags=self._include_tags,
-            should_validate=self._should_validate,
-            retries=self._retries,
-            note=self._note,
-            debug=self._debug,
+        from ..utils.chain_logger import (
+            AgentLogContext, new_query_id, _now,
+            log_agent_start, log_agent_step, log_chain_trace, _sum_token_field,
         )
+        from ..utils.memory import resolve_memory, MemoryContext, MEMORY_DISABLED
+
+        prompt = inputs["prompt"]
+        conversation_id = inputs.get("conversation_id") or self._conversation_id
+
+        # ---- memory resolution (once per top-level invocation) ----
+        _chain_ctx = self._received_chain_context
+        if _chain_ctx.get("memory") is None and (self._enable_memory or config.enable_knowledge_base):
+            _chain_ctx["memory"] = resolve_memory(
+                llm=self._llm,
+                conn_params=self._get_conn_params(),
+                conversation_id=conversation_id,
+                prompt=prompt,
+                enable_memory=self._enable_memory,
+                memory_window_size=self._memory_window_size,
+                concept_names=self._concepts_list,
+                agent=self._agent,
+                ontology=self._ontology,
+            )
+        memory_ctx = _chain_ctx.get("memory")
+        memory_ctx = memory_ctx if isinstance(memory_ctx, MemoryContext) else None
+
+        _log_ctx = self._received_log_ctx
+
+        if _log_ctx is None and self._enable_logging:
+            _query_id = new_query_id()
+            _log_ctx = AgentLogContext(
+                query_id=_query_id,
+                agent_name=self._agent or "",
+                ontology=self._ontology or "",
+                url=build_server_url(self._url, config.thrift_host, config.thrift_port),
+                token=self._token,
+                chain_type="IdentifyTimbrConceptChain",
+                start_time=_now(),
+                prompt=prompt,
+                enable_trace=self._enable_trace,
+                is_delegated=False,
+                conversation_id=conversation_id or _query_id,
+                verify_ssl=self._verify_ssl,
+            )
+            log_agent_start(_log_ctx, self._ontology, None)
+            self._owned_log_ctx = _log_ctx
+
+        if _log_ctx:
+            _log_ctx.current_step = "identifying_concept"
+            log_agent_step(_log_ctx)
+
+        _chain_start = _now()
+        run_control.checkpoint("identify_concept")
+        try:
+            from ..kbclient import fetch_rules
+            kb_rules = fetch_rules(
+                self._get_conn_params(), agent=self._agent, ontology=self._ontology
+            )
+            res = determine_concept(
+                question=prompt,
+                llm=self._llm,
+                conn_params=self._get_conn_params(),
+                concepts_list=self._concepts_list,
+                views_list=self._views_list,
+                include_logic_concepts=self._include_logic_concepts,
+                include_tags=self._include_tags,
+                should_validate=self._should_validate,
+                retries=self._retries,
+                note=self._note,
+                debug=self._debug,
+                memory_context=memory_ctx,
+                enable_ontology_questions=self._enable_ontology_questions,
+                rules=kb_rules,
+            )
+        except Exception as exc:
+            if run_control.is_cancelled():
+                raise  # recorded as cancelled by the base Chain
+            error = str(exc)
+            logger.error("IdentifyTimbrConceptChain determine_concept failed: %s", error)
+            if _log_ctx:
+                log_chain_trace(
+                    ctx=_log_ctx,
+                    chain_type="IdentifyTimbrConceptChain",
+                    start_time=_chain_start,
+                    status="failed",
+                    question=prompt,
+                    ontology=self._ontology,
+                    schema=None,
+                    concept=None,
+                    chain_output={"error": error},
+                    error=error,
+                    usage_metadata={},
+                )
+            return sanitize_results(
+                self.output_keys,
+                {
+                    **inputs,
+                    "ontology": self._ontology,
+                    "schema": None,
+                    "concept": None,
+                    "concept_metadata": None,
+                    "identify_concept_reason": None,
+                    "error": error,
+                    self.usage_metadata_key: {},
+                    "conversation_id": conversation_id or (_log_ctx.query_id if _log_ctx else None),
+                },
+            )
 
         usage_metadata = res.pop("usage_metadata", {})
-        return {
+        _duration_ms = res.pop("duration_ms", 0)
+        concept = res.get("concept")
+
+        if _log_ctx:
+            if concept:
+                _log_ctx.concept = concept
+
+        _chain_ctx = self._received_chain_context
+        _chain_ctx["duration"]["IdentifyTimbrConceptChain"] = _duration_ms
+        if res.get("identify_concept_reason"):
+            _chain_ctx["reasoning"]["identify_concept_reason"] = res["identify_concept_reason"]
+        _chain_ctx["tokens"]["IdentifyTimbrConceptChain"] = {
+            "total_tokens": _sum_token_field(usage_metadata, "total_tokens", "approximate"),
+            "input_tokens":  _sum_token_field(usage_metadata, "input_tokens"),
+            "output_tokens": _sum_token_field(usage_metadata, "output_tokens"),
+        }
+
+        result = {
+            **inputs,
             **res,
             self.usage_metadata_key: usage_metadata,
+            "conversation_id": conversation_id or (_log_ctx.query_id if _log_ctx else None),
         }
+
+        if _log_ctx:
+            log_chain_trace(
+                ctx=_log_ctx,
+                chain_type="IdentifyTimbrConceptChain",
+                start_time=_chain_start,
+                status="completed",
+                question=prompt,
+                ontology=self._ontology,
+                schema=res.get("schema"),
+                concept=concept,
+                chain_output={"concept": concept, "identify_concept_reason": result.get("identify_concept_reason")},
+                usage_metadata=usage_metadata,
+            )
+
+        return sanitize_results(self.output_keys, result)

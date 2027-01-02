@@ -7,7 +7,7 @@ name = "langchain-timbr"
 dynamic = ["version"]
 description = "LangChain & LangGraph extensions that parse LLM prompts into Timbr semantic SQL and execute them."
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10,<3.15"
 license = {text = "MIT"}
 authors = [{ name = "Timbr.ai", email = "contact@timbr.ai" }]
 keywords = ["LLM", "LangChain", "LangGraph", "Timbr", "Semantic Layer", "Knowledge Graph", "SQL", "Agents"]
@@ -18,118 +18,115 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Intended Audience :: Developers",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 dependencies = [
-  # Core dependencies that are the same across all Python versions
-  "pydantic==2.10.4",
-  "tiktoken==0.8.0",
-  "uvicorn==0.34.0",
-  "pytimbr-api>=2.1.0",
-  "langchain-core>=0.3.81",
-  "langgraph-checkpoint==3.0.0",
-
-  # Python 3.11+ versions (same for 3.11 and 3.12+)
-  "cryptography==46.0.5; python_version>='3.11'",
-  "langchain==0.3.27; python_version>='3.11'",
-  "langchain-community==0.3.30; python_version>='3.11'",
-  "langgraph==1.0.1; python_version>='3.11'",
-  "transformers==4.57.0; python_version>='3.11'",
-
-  # Python 3.10 specific versions
-  "cryptography>=44.0.3; python_version=='3.10'",
-  "langchain>=0.3.25; python_version=='3.10'",
-  "langchain-community>=0.3.27; python_version=='3.10'",
-  "langgraph>=0.3.20; python_version=='3.10'",
-  "transformers>=4.53; python_version=='3.10'",
+  "pydantic~=2.14.1",
+  "tiktoken~=0.14.0",
+  "uvicorn~=0.54.0",
+  "pytimbr-api~=2.2.0",
+  "langchain~=1.4.7",
+  "langchain-core~=1.7.1",
+  "langchain-community~=0.4.2",
+  "langgraph~=1.2.18",
+  "langgraph-checkpoint~=4.3.1",
+  "cryptography~=51.0.1",
+  "pyOpenSSL~=26.4.0",
+  # transformers 5.21+ requires Python 3.11+
+  "transformers~=5.21.1; python_version>='3.11'",
+  "transformers~=5.20.2; python_version<'3.11'",
+  "uuid6~=2025.0.1",
+  "rapidfuzz~=3.14",
+  "pyahocorasick~=2.3",
 ]
 
 [project.optional-dependencies]
-# LLM providers - using conditional versions
 openai = [
-  "openai==2.1.0; python_version>='3.11'", 
-  "langchain-openai==0.3.34; python_version>='3.11'",
-  "openai>=1.77.0; python_version=='3.10'", 
-  "langchain-openai>=0.3.16; python_version=='3.10'"
+  "openai~=3.41.0; python_version<'3.14'",
+  "langchain-openai~=1.7.3; python_version<'3.14'",
 ]
 azure_openai = [
-  "azure-identity==1.25.0; python_version>='3.11'", 
-  "openai==2.1.0; python_version>='3.11'", 
-  "langchain-openai==0.3.34; python_version>='3.11'",
-  "azure-identity>=1.16.1; python_version=='3.10'", 
-  "openai>=1.77.0; python_version=='3.10'", 
-  "langchain-openai>=0.3.16; python_version=='3.10'"
+  "azure-identity~=1.27.0; python_version<'3.14'",
+  "openai~=3.41.0; python_version<'3.14'",
+  "langchain-openai~=1.7.3; python_version<'3.14'",
 ]
 anthropic = [
-  "anthropic==0.42.0", 
-  "langchain-anthropic==0.3.5; python_version>='3.11'",
-  "langchain-anthropic>=0.3.1; python_version=='3.10'"
+  "anthropic~=2.3.0; python_version<'3.14'",
+  "langchain-anthropic~=1.7.7; python_version<'3.14'",
 ]
 google = [
-  "langchain-google-genai==2.0.10; python_version>='3.11'", 
-  "google-generativeai==0.8.4",
-  "langchain-google-genai>=2.0.9; python_version=='3.10'"
+  "google-cloud-aiplatform>=2.7.0; python_version<'3.14'",
+  "langchain-google-genai~=4.4.2; python_version<'3.14'",
 ]
 vertex_ai = [
-  "langchain-google-vertexai==2.1.2; python_version>='3.11'", 
-  "google-generativeai==0.8.4",
-  "langchain-google-vertexai>=2.0.28; python_version=='3.10'"
+  "google-cloud-aiplatform>=2.7.0; python_version<'3.14'",
+  "langchain-google-vertexai~=3.2.5; python_version<'3.14'",
+  "pyarrow~=25.0.1; python_version<'3.14'",
 ]
+# snowflake 1.14+ and snowflake-connector-python 4.8.1+ require Python 3.11+
+# Python 3.10 stays on snowflake-connector-python 4.8.0, which is affected by CVE-2026-123859
+# (write_pandas SQL injection, non-default config only). langchain-timbr never calls write_pandas.
 snowflake = [
-  "opentelemetry-api==1.38.0; python_version<'3.12'",
-  "opentelemetry-sdk==1.38.0; python_version<'3.12'",
-  "snowflake==1.8.0; python_version>='3.11'", 
-  "snowflake-snowpark-python==1.39.1; python_version>='3.11'",
-  "snowflake>=1.8.0; python_version=='3.10'", 
-  "snowflake-snowpark-python>=1.39.1; python_version=='3.10'"
+  "opentelemetry-api~=1.45.2; python_version<'3.12'",
+  "opentelemetry-sdk~=1.45.2; python_version<'3.12'",
+  "snowflake~=1.14.0; python_version>='3.11' and python_version<'3.14'",
+  "snowflake~=1.13.2; python_version<'3.11'",
+  "snowflake-snowpark-python~=1.55.3; python_version<'3.14'",
+  "snowflake-connector-python[pandas]~=4.8.1; python_version>='3.11' and python_version<'3.14'",
+  "snowflake-connector-python[pandas]~=4.8.0; python_version<'3.11'",
 ]
 databricks = [
-  "databricks-langchain<=0.7.1",
-  "databricks-sdk<=0.64.0"
+  "databricks-langchain~=0.22.0; python_version<'3.14'",
+  "databricks-sdk~=0.158.0; python_version<'3.14'",
+  "pyarrow~=25.0.1; python_version<'3.14'",
 ]
 bedrock = [
-  "langchain-aws==0.2.35",
+  "langchain-aws~=1.9.1; python_version<'3.14'",
+]
+tracing = [
+  "langsmith>=0.8.0; python_version<'3.14'",
 ]
 
 # Development and testing
 dev = [
-  "pytest==8.3.4",
-  "langchain-tests==0.3.22; python_version>='3.11'",
-  "uvicorn==0.34.0",
-  "langchain-tests>=0.3.20; python_version=='3.10'",
+  "langchain-tests~=1.1.9; python_version<'3.14'",
+  "pytest~=9.2.0; python_version<'3.14'",
+  "pytest-rerunfailures~=16.7; python_version<'3.14'",
 ]
 
 # All optional dependencies
+# NOTE: Python 3.14 is currently base-package-only.
+# Optional dependency groups are gated with `; python_version < '3.14'` until
+# provider compatibility is validated end-to-end.
 all = [
-  "pytest==8.3.4",
-  "uvicorn==0.34.0",
-  "anthropic==0.42.0",
-  "google-generativeai==0.8.4",
-  "databricks-langchain<=0.7.1",
-  "databricks-sdk<=0.64.0",
-  "langchain-aws>=0.2.35,<1",
-  # Python 3.11+ versions
-  "azure-identity==1.25.0; python_version>='3.11'",
-  "langchain-anthropic==0.3.5; python_version>='3.11'",
-  "openai==2.1.0; python_version>='3.11'",
-  "langchain-openai==0.3.34; python_version>='3.11'",
-  "langchain-google-genai==2.0.10; python_version>='3.11'",
-  "langchain-google-vertexai==2.1.2; python_version>='3.11'",
-  "snowflake==1.8.0; python_version>='3.11'",
-  "snowflake-snowpark-python==1.39.1; python_version>='3.11'",
-  "langchain-tests==0.3.22; python_version>='3.11'",
-  # Python 3.10 versions
-  "azure-identity>=1.16.1; python_version=='3.10'",
-  "langchain-anthropic>=0.3.1; python_version=='3.10'",
-  "openai>=1.77.0; python_version=='3.10'",
-  "langchain-openai>=0.3.16; python_version=='3.10'",
-  "langchain-google-genai>=2.0.9; python_version=='3.10'",
-  "langchain-google-vertexai>=2.0.28; python_version=='3.10'",
-  "snowflake>=1.8.0; python_version=='3.10'",
-  "snowflake-snowpark-python>=1.39.1; python_version=='3.10'",
-  "langchain-tests>=0.3.20; python_version=='3.10'",
+  "anthropic~=2.3.0; python_version<'3.14'",
+  "azure-identity~=1.27.0; python_version<'3.14'",
+  "databricks-langchain~=0.22.0; python_version<'3.14'",
+  "databricks-sdk~=0.158.0; python_version<'3.14'",
+  "google-cloud-aiplatform>=2.7.0; python_version<'3.14'",
+  "jiter~=0.18.0; python_version<'3.14'",
+  "langchain-anthropic~=1.7.7; python_version<'3.14'",
+  "langchain-aws~=1.9.1; python_version<'3.14'",
+  "langchain-google-genai~=4.4.2; python_version<'3.14'",
+  "langchain-google-vertexai~=3.2.5; python_version<'3.14'",
+  "langchain-openai~=1.7.3; python_version<'3.14'",
+  "langchain-tests~=1.1.9; python_version<'3.14'",
+  "langsmith>=0.8.0; python_version<'3.14'",
+  "openai~=3.41.0; python_version<'3.14'",
+  "opentelemetry-api~=1.45.2; python_version<'3.12'",
+  "opentelemetry-sdk~=1.45.2; python_version<'3.12'",
+  "pyarrow~=25.0.1; python_version<'3.14'",
+  "pytest~=9.2.0; python_version<'3.14'",
+  "pytest-rerunfailures~=16.7; python_version<'3.14'",
+  "snowflake~=1.14.0; python_version>='3.11' and python_version<'3.14'",
+  "snowflake~=1.13.2; python_version<'3.11'",
+  "snowflake-snowpark-python~=1.55.3; python_version<'3.14'",
+  "snowflake-connector-python[pandas]~=4.8.1; python_version>='3.11' and python_version<'3.14'",
+  "snowflake-connector-python[pandas]~=4.8.0; python_version<'3.11'",
 ]
 
 [project.urls]
@@ -137,6 +134,9 @@ Homepage = "https://github.com/WPSemantix/langchain-timbr"
 Documentation = "https://docs.timbr.ai/doc/docs/integration/langchain-sdk/"
 Source = "https://github.com/WPSemantix/langchain-timbr"
 Issues = "https://github.com/WPSemantix/langchain-timbr/issues"
+
+[project.scripts]
+langchain-timbr-benchmark = "langchain_timbr.benchmark_cli:main"
 
 [tool.hatch.version]
 source = "vcs"                                          # version comes from git

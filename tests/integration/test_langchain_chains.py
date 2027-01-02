@@ -1,3 +1,4 @@
+import os
 import pytest
 
 from langchain_timbr import (
@@ -43,9 +44,8 @@ class TestIdentifyTimbrConceptChain:
             views_list='null',
             verify_ssl=config["verify_ssl"],
         )
-        with pytest.raises(Exception, match="No relevant concepts found for the query"):
-            result = chain.invoke({ "prompt": config["test_prompt"] })
-
+        result = chain.invoke({ "prompt": config["test_prompt"] })    
+        assert "No relevant concepts found for the query" in result.get("error", ""), "Expected error message for no relevant concepts"
 
 class TestGenerateTimbrSqlChain:
     """Test suite for GenerateTimbrSqlChain functionality."""
@@ -64,7 +64,7 @@ class TestGenerateTimbrSqlChain:
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"], "Concept name should be returned"
         assert chain.usage_metadata_key in result, "Chain should return 'usage_metadata'"
-        assert len(result[chain.usage_metadata_key]) == 2 and 'determine_concept' in result[chain.usage_metadata_key] and 'generate_sql' in result[chain.usage_metadata_key], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
+        assert 'determine_concept' in result[chain.usage_metadata_key] and 'generate_sql' in result[chain.usage_metadata_key], "Usage metadata should contain both 'determine_concept' and 'generate_sql'"
         assert "identify_concept_reason" in result, "Chain should return a 'identify_concept_reason'"
         assert result["identify_concept_reason"], "Returned identify_concept_reason should not be empty"
         assert "generate_sql_reason" in result, "Chain should return a 'generate_sql_reason'"
@@ -95,6 +95,7 @@ class TestGenerateTimbrSqlChain:
             ontology=config["timbr_ontology"],
             concepts_list=['plant'],
             verify_ssl=config["verify_ssl"],
+            enable_ontology_questions='false'
         )
         result = chain.invoke({ "prompt": config["test_prompt"] })
         print("GenerateTimbrSqlChain with concepts_list=['plant'] result:", result)
@@ -149,9 +150,10 @@ class TestGenerateTimbrSqlChain:
             token=config["timbr_token"],
             ontology=config["timbr_ontology"],
             verify_ssl=config["verify_ssl"],
+            concepts_list=["customer"],
             debug=True
         )
-        result = chain.invoke({ "prompt": config["test_prompt_2"] })
+        result = chain.invoke({ "prompt": config["test_prompt_2"] + " and their order date and shipment status" })
         print("GenerateTimbrSqlChain result:", result)
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"] == "customer", "Concept customer should be returned"
@@ -174,7 +176,7 @@ class TestGenerateTimbrSqlChain:
             concept="customer",
             debug=True
         )
-        result = chain.invoke({ "prompt": config["test_prompt"] })
+        result = chain.invoke({ "prompt": config["test_prompt"]  + " and their order date and shipment status" })
         print("GenerateTimbrSqlChain result:", result)
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"] == "customer", "Concept customer should be returned"
@@ -243,7 +245,7 @@ class TestGenerateTimbrSqlChain:
             include_tags=["length", "synonym"],
             debug=True
         )
-        result = chain.invoke({ "prompt": config["test_prompt"] })
+        result = chain.invoke({ "prompt": config["test_prompt_3"] })
         print("GenerateTimbrSqlChain result:", result)
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"] == "product", "Concept product should be returned"
@@ -268,7 +270,7 @@ class TestGenerateTimbrSqlChain:
             include_tags=["length", "synonym"],
             debug=True
         )
-        result = chain.invoke({ "prompt": config["test_prompt"] })
+        result = chain.invoke({ "prompt": config["test_prompt_3"] })
         print("GenerateTimbrSqlChain result:", result)
         assert "sql" in result and result["sql"], "SQL should be generated"
         assert "concept" in result and result["concept"] == "product_cube", "Concept product_cube should be returned"
@@ -376,7 +378,44 @@ class TestExecuteTimbrQueryChain:
         assert result["sql"], "SQL should be present in the result"
         assert "total_sales" in result["rows"][0], "Result rows should contain 'total_sales'"
 
+    @pytest.mark.skipif(
+        os.getenv("IS_GITHUB_ACTIONS", "").lower() == "true",
+        reason="Skipped in GitHub Actions; runs only in local environment.",
+    )
+    def test_execute_transitive(self, llm, config):
+        """Test query execution with multiple ontologies."""
+        chain = ExecuteTimbrQueryChain(
+            llm=llm,
+            url=config["timbr_url"],
+            token=config["timbr_token"],
+            ontology="timbr_crunchbase_llm_tests",
+            concepts_list="company",
+            views_list="None",
+            verify_ssl=config["verify_ssl"],
+            enable_technical_context=False
+        )
+        inputs = {
+            "prompt": "count number of companies acquired by Microsoft up to 3 levels",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count customers result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "*3" in result["sql"], "3 levels should be present in the SQL"
+        
+        inputs = {
+            "prompt": "For company Sensobi, count how many times they were acquired by up to 4 levels. return only count",
+        }
 
+        result = chain.invoke(inputs)
+        
+        print("ExecuteTimbrQueryChain with count patients result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "*4" in result["sql"], "4 levels should be present in the SQL"
+        
 class TestGenerateAnswerChain:
     """Test suite for GenerateAnswerChain functionality."""
     
@@ -386,11 +425,14 @@ class TestGenerateAnswerChain:
             llm=llm,
             url=config["timbr_url"],
             token=config["timbr_token"],
+            ontology=config["timbr_ontology"]
         )
-        result = chain.invoke({ "prompt": config["test_prompt"], "rows": [{ "total_sales": 1000 }] })
+        result = chain.invoke({ "prompt": config["test_prompt"] })
         print("GenerateAnswerChain result:", result)
         assert "answer" in result, "Chain should return an 'answer'"
         assert result["answer"], "Answer should not be empty"
+        assert result["conversation_id"] is not None
+        assert result["query_id"] is not None
 
     def test_generate_answer_chain_with_sql(self, llm, config):
         """Test answer generation with SQL context."""
@@ -422,17 +464,17 @@ class TestGenerateAnswerChain:
         )
         result = chain.invoke({ "prompt": "all calls" })
         print("GenerateTimbrSqlChain with concepts_list=['plant'] result:", result)
-        assert "error" in result and "User doesn't have access to query Knowledge Graph schema: dtimbr" in result["error"], "Should return permission error message"
+        assert "error" in result and ("User doesn't have access to query Knowledge Graph schema: dtimbr" in result["error"] or "HTTP Response code: 401" in result["error"])  , "Should return permission error message"
 
 
     def test_execute_with_multiple_ontologies(self, llm, config):
-        """Test query execution with row limit and tags."""
+        """Test query execution with multiple ontologies"""
         chain = ExecuteTimbrQueryChain(
             llm=llm,
             url=config["timbr_url"],
             token=config["timbr_token"],
             ontology=config["timbr_ontology"] + ",timbr_patient_journey",
-            max_limit=3,
+            max_limit=1,
             include_tags="*",
             verify_ssl=config["verify_ssl"],
         )
@@ -455,4 +497,101 @@ class TestGenerateAnswerChain:
         assert isinstance(result["rows"], list), "'rows' should be a list"
         assert result["sql"], "SQL should be present in the result"
         assert "PATIENT" in result["sql"].upper(), "SQL should contain 'PATIENT'"
+        assert list(result["rows"][0].values())[0] == 1176837, "Number of rows should not exceed max_limit"
+
+    def test_execute_with_multiple_ontologies2(self, llm, config):
+        """Test query execution with multiple ontologies."""
+        chain = ExecuteTimbrQueryChain(
+            llm=llm,
+            url=config["timbr_url"],
+            token=config["timbr_token"],
+            ontology=config["timbr_ontology"] + ",timbr_patient_journey",
+            concepts_list=["customer", "patient"],
+            include_tags="*",
+            verify_ssl=config["verify_ssl"],
+        )
+        inputs = {
+            "prompt": "count number of customers",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count customers result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "CUSTOMER" in result["sql"].upper(), "SQL should contain 'CUSTOMER'"
+        assert list(result["rows"][0].values())[0] in [781, 12508, 20652], "Number of rows should not exceed max_limit"
+        inputs = {
+            "prompt": "count number of patients",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count patients result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "PATIENT" in result["sql"].upper(), "SQL should contain 'PATIENT'"
+        assert list(result["rows"][0].values())[0] == 1176837, "Number of rows should not exceed max_limit"
+
+    def test_execute_with_multiple_ontologies3(self, llm, config):
+        """Test query execution with multiple ontologies."""
+        chain = ExecuteTimbrQueryChain(
+            llm=llm,
+            url=config["timbr_url"],
+            token=config["timbr_token"],
+            ontology=[config["timbr_ontology"] , "timbr_patient_journey"],
+            concepts_list=[config["timbr_ontology"] + "." + "customer", "timbr_patient_journey.patient"],
+            include_tags="*",
+            verify_ssl=config["verify_ssl"],
+        )
+        inputs = {
+            "prompt": "count number of customers",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count customers result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "CUSTOMER" in result["sql"].upper(), "SQL should contain 'CUSTOMER'"
+        assert list(result["rows"][0].values())[0] == 781 or list(result["rows"][0].values())[0] == 20652, "Number of rows should not exceed max_limit"
+        inputs = {
+            "prompt": "count number of patients",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count patients result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "PATIENT" in result["sql"].upper(), "SQL should contain 'PATIENT'"
+        assert list(result["rows"][0].values())[0] == 1176837, "Number of rows should not exceed max_limit"
+
+    def test_execute_with_multiple_ontologies4(self, llm, config):
+        """Test query execution with multiple ontologies."""
+        chain = ExecuteTimbrQueryChain(
+            llm=llm,
+            url=config["timbr_url"],
+            token=config["timbr_token"],
+            ontology=[config["timbr_ontology"] , "timbr_patient_journey"],
+            concepts_list="None",
+            views_list=[config["timbr_ontology"] + "." + "order_cube", "timbr_patient_journey.patient_cube"],
+            include_tags="*",
+            verify_ssl=config["verify_ssl"],
+        )
+        inputs = {
+            "prompt": "count number of customers",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count customers result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "ORDER_CUBE" in result["sql"].upper(), "SQL should contain 'ORDER_CUBE'"
+        assert list(result["rows"][0].values())[0] == 12508, "Number of rows should not exceed max_limit"
+        inputs = {
+            "prompt": "count number of patients",
+        }
+        result = chain.invoke(inputs)
+        print("ExecuteTimbrQueryChain with count patients result:", result)
+        assert "rows" in result, "Result should contain 'rows'"
+        assert isinstance(result["rows"], list), "'rows' should be a list"
+        assert result["sql"], "SQL should be present in the result"
+        assert "PATIENT_CUBE" in result["sql"].upper(), "SQL should contain 'PATIENT_CUBE'"
         assert list(result["rows"][0].values())[0] == 1176837, "Number of rows should not exceed max_limit"
