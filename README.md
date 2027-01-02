@@ -60,7 +60,7 @@ For comprehensive documentation and usage examples, please visit:
 
 ## Configuration
 
-The SDK uses environment variables for configuration. All configurations are optional - when set, they serve as default values for `langchain-timbr` provided tools. Below are all available configuration options:
+The SDK uses environment variables for configuration. All configurations are optional - when set, they serve as default values for `langchain-timbr` provided tools. Below are the main configuration options; [`config.py`](https://github.com/WPSemantix/langchain-timbr/blob/main/src/langchain_timbr/config.py) has the full list, including tuning settings:
 
 ### Configuration Options
 
@@ -69,8 +69,8 @@ The SDK uses environment variables for configuration. All configurations are opt
 - **`TIMBR_URL`** - The URL of your Timbr server
 - **`TIMBR_TOKEN`** - Authentication token for accessing the Timbr server
 - **`TIMBR_ONTOLOGY`** - The ontology to use (also accepts `ONTOLOGY` as an alias)
-- **`IS_JWT`** - Whether the token is a JWT token (true/false)
-- **`JWT_TENANT_ID`** - Tenant ID for JWT authentication
+- **`IS_JWT`** - Whether the token is a JWT token (true/false, default: `false`)
+- **`JWT_TENANT_ID`** - Tenant ID for JWT and service principal authentication
 - **`JWT_CLIENT_ID`** - Service principal client ID (used only when no token is provided)
 - **`JWT_CLIENT_SECRET`** - Service principal client secret (used only when no token is provided)
 - **`JWT_SCOPE`** - Service principal token scope, e.g. `api://<timbr-app-id>/.default`
@@ -103,7 +103,7 @@ All chains, agents, and nodes accept the same authentication and user-context pa
 
 ### JWT authentication
 
-To authenticate with a JWT access token (for example, one obtained from Azure AD / OAuth), pass the token as `token` and set `is_jwt=True`. In multi-tenant environments also pass `jwt_tenant_id` (these can also be set via the `IS_JWT` and `JWT_TENANT_ID` environment variables):
+To authenticate with a JWT access token (for example, one obtained from Azure AD / OAuth), pass the token as `token` and set `is_jwt=True`. In multi-tenant environments also pass `jwt_tenant_id`. When a parameter is not passed, the `IS_JWT` and `JWT_TENANT_ID` environment variables are used instead. With `IS_JWT=true`, pass `is_jwt=False` wherever you use a regular Timbr token:
 
 ```python
 from langchain_timbr import create_timbr_sql_agent
@@ -149,10 +149,10 @@ result = chain.invoke({"prompt": "What are the total sales for last month?"})
 
 ## Conversation Memory
 
-- **`TIMBR_ENABLE_MEMORY`** - Enable conversation memory for follow-up question detection (true/false, default: false)
+- **`TIMBR_ENABLE_MEMORY`** - Enable conversation memory for follow-up question detection (true/false, default: `true`)
 - **`TIMBR_MEMORY_WINDOW_SIZE`** - Number of past conversation turns to consider when detecting follow-ups (default: 3)
 
-Enable memory (via `TIMBR_ENABLE_MEMORY=true` or by passing `enable_memory=True`) and call the agent with the **same** `conversation_id` across turns so follow-up questions are resolved against the prior context:
+Memory is on by default (turn it off with `TIMBR_ENABLE_MEMORY=false` or by passing `enable_memory=False`). Call the agent with the **same** `conversation_id` across turns so follow-up questions are resolved against the prior context:
 
 ```python
 from langchain_timbr import create_timbr_sql_agent
@@ -162,7 +162,7 @@ agent_executor = create_timbr_sql_agent(
     url="https://your-timbr-server",
     token="your-token",
     ontology="your_ontology",
-    enable_memory=True,             # or set TIMBR_ENABLE_MEMORY=true
+    enable_memory=True,             # the default, unless TIMBR_ENABLE_MEMORY=false
     conversation_id="conv-123",     # reuse the same id across turns
 )
 
@@ -230,8 +230,8 @@ chain = ExecuteTimbrQueryChain(
 Metadata context is the sub-graph of your ontology (concepts, properties, measures, relationships) that gets put into the Data Agent context. Bigger sub-graph give the LLM more to work with but cost more tokens.
 
 - **`METADATA_CONTEXT_MODE`**
-  - `static` (default) - Send the pre-computed ontology sub-graph. Fast, predictable, but can be large.
-  - `dynamic` -  Identify the relevant concepts and paths and rebuilds a leaner sub-graph. Smaller prompt, but adds more steps.
+  - `static` - Send the pre-computed ontology sub-graph. Fast, predictable, but can be large.
+  - `dynamic` (default) - Identifies the relevant concepts and paths and rebuilds a leaner sub-graph. Smaller prompt, but adds more steps.
 - **`METADATA_CONTEXT_MAX_TOKENS`** - Token budget for the metadata sub-graph. In `dynamic` mode it's a soft cap — the pipeline trims the rebuilt sub-graph to fit, but emits over-budget rather than failing.
 
 ### Graph Depth
@@ -261,7 +261,7 @@ chain = ExecuteTimbrQueryChain(
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `metadata_context_mode` | `Optional[str]` | `"static"` | How the ontology sub-graph is chosen (`static`, `dynamic`) |
+| `metadata_context_mode` | `Optional[str]` | `"dynamic"` | How the ontology sub-graph is chosen (`static`, `dynamic`) |
 | `metadata_context_max_tokens` | `Optional[int]` | `12000` | Token budget for the metadata sub-graph (soft cap in `dynamic`) |
 | `graph_depth` | `Optional[int]` | `1` | Default relationship hops to traverse per query |
 | `max_graph_depth` | `Optional[int]` | `3` | Hard upper bound on hops the dynamic pipeline may explore |
@@ -270,11 +270,12 @@ chain = ExecuteTimbrQueryChain(
 
 ## Monitoring & History
 
-- **`TIMBR_ENABLE_TRACE`** - Enable detailed trace logging for agent/chain execution (true/false, default: `false`)
-- **`TIMBR_ENABLE_HISTORY`** - Enable query history tracking (true/false, default: `false`)
+- **`TIMBR_ENABLE_TRACE`** - Enable detailed trace logging for agent/chain execution (true/false, default: `true`)
+- **`TIMBR_ENABLE_HISTORY`** - Enable query history tracking for runs that generate an answer (true/false, default: `true`)
+- **`TIMBR_ENABLE_SQL_HISTORY`** - Enable query history tracking for runs that return only the SQL and rows (true/false, default: `false`)
 - **`TIMBR_HISTORY_SAVE_RESULTS`** - Whether to save query result rows in history (true/false, default: `false`)
 
-The SDK supports optional execution tracing and query history recording. These can be enabled via environment variables (see above) or set directly on `TimbrSqlAgent`:
+By default, the SDK records execution traces, and query history for runs that generate an answer. These can be changed via environment variables (see above) or set directly on `TimbrSqlAgent`:
 
 ```python
 from langchain_timbr import TimbrSqlAgent

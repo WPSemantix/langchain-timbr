@@ -5,7 +5,7 @@ from langchain_core.language_models.llms import LLM
 from langchain_timbr.utils.timbr_utils import get_timbr_agent_options
 
 from ..utils.general import parse_list, to_boolean, to_integer, validate_timbr_connection_params, sanitize_results
-from ..utils.timbr_auth import resolve_timbr_auth, resolve_conn_params_auth
+from ..utils.timbr_auth import resolve_jwt_settings, resolve_timbr_auth, resolve_conn_params_auth
 from ..utils.timbr_utils import run_query, validate_sql, build_server_url, _get_ontology_version
 from ..utils.error_classes import NON_RETRYABLE, classify_error
 from .. import ontology_metadata
@@ -70,7 +70,7 @@ class ExecuteTimbrQueryChain(Chain):
         max_graph_depth: Optional[int] = config.max_graph_depth,
         agent: Optional[str] = None,
         verify_ssl: Optional[bool] = True,
-        is_jwt: Optional[bool] = False,
+        is_jwt: Optional[bool] = None,
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
         enable_reasoning: Optional[bool] = None,
@@ -112,8 +112,8 @@ class ExecuteTimbrQueryChain(Chain):
         :param graph_depth: Maximum number of relationship hops to traverse from the source concept during schema exploration (default is 1).
         :param agent: Optional Timbr agent name for options setup.
         :param verify_ssl: Whether to verify SSL certificates (default is True).
-        :param is_jwt: Whether to use JWT authentication (default is False).
-        :param jwt_tenant_id: JWT tenant ID for multi-tenant environments (required when is_jwt=True).
+        :param is_jwt: Whether the token is a JWT (optional, defaults to the IS_JWT environment variable). Pass False for a regular Timbr token when IS_JWT is set.
+        :param jwt_tenant_id: Tenant ID of the JWT, for multi-tenant environments (optional, defaults to the JWT_TENANT_ID environment variable when the token is a JWT).
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
         :param enable_reasoning: Whether to enable reasoning during SQL generation (default is False).
         :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
@@ -164,8 +164,7 @@ class ExecuteTimbrQueryChain(Chain):
         self._url = url if url is not None else config.url
         self._token = token if token is not None else config.token
         self._verify_ssl = to_boolean(verify_ssl)
-        self._is_jwt = to_boolean(is_jwt)
-        self._jwt_tenant_id = jwt_tenant_id
+        self._is_jwt, self._jwt_tenant_id = resolve_jwt_settings(is_jwt, jwt_tenant_id)
         # A JWT is exchanged for the caller's Timbr token, which is used from here on
         self._token, self._is_jwt = resolve_timbr_auth(self._url, self._token, self._is_jwt, self._jwt_tenant_id, self._verify_ssl)
         

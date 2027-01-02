@@ -1,12 +1,15 @@
 """Unit tests for exchanging a JWT for a Timbr token (utils/timbr_auth.py). No real OAuth or Timbr calls."""
+import inspect
+
 import pytest
 from unittest.mock import Mock, patch
 
-from langchain_timbr import config
+import langchain_timbr
+from langchain_timbr import TimbrSqlAgent, config, create_timbr_sql_agent
 from langchain_timbr.langchain.execute_timbr_query_chain import ExecuteTimbrQueryChain
 from langchain_timbr.timbr_llm_connector import TimbrLlmConnector
 from langchain_timbr.utils import timbr_auth, timbr_utils
-from langchain_timbr.utils.timbr_auth import exchange_jwt, resolve_timbr_auth
+from langchain_timbr.utils.timbr_auth import exchange_jwt, resolve_jwt_settings, resolve_timbr_auth
 
 URL = "https://timbr.example"
 JWT = "eyJ.header.payload-signature"
@@ -19,6 +22,7 @@ def _clean_state(monkeypatch):
     timbr_auth._spn_timbr_token.cache_clear()
     for name in ("jwt_client_id", "jwt_client_secret", "jwt_scope", "jwt_tenant_id"):
         monkeypatch.setattr(config, name, None)
+    monkeypatch.setattr(config, "is_jwt", False)
     yield
     exchange_jwt.cache_clear()
     timbr_auth._spn_timbr_token.cache_clear()
@@ -193,3 +197,100 @@ class TestChainsUseExchangedToken:
         conn_params = connector._get_conn_params()
         assert conn_params["token"] == TIMBR_TOKEN
         assert conn_params["is_jwt"] is False
+
+
+# Everything a caller can construct with is_jwt / jwt_tenant_id.
+JWT_ENTRY_POINTS = [
+    getattr(langchain_timbr, name) for name in (
+        "IdentifyTimbrConceptChain", "GenerateTimbrSqlChain", "ValidateTimbrSqlChain",
+        "ExecuteTimbrQueryChain", "GenerateAnswerChain",
+        "IdentifyConceptNode", "GenerateTimbrSqlNode", "ValidateSemanticSqlNode",
+        "ExecuteSemanticQueryNode", "GenerateResponseNode",
+        "TimbrSqlAgent", "create_timbr_sql_agent", "TimbrLlmConnector",
+    )
+]
+
+
+def _conn_params_of(obj):
+    """Connection parameters of a chain, or of the chain a node / agent wraps."""
+    for attr in ("chain", "_chain"):
+        obj = getattr(obj, attr, obj)
+    return obj._get_conn_params()
+
+
+class TestJwtSettingsFromEnv:
+    """IS_JWT / JWT_TENANT_ID apply to whatever the caller did not pass."""
+
+    @pytest.fixture
+    def jwt_env(self, monkeypatch):
+        monkeypatch.setattr(config, "is_jwt", True)
+        monkeypatch.setattr(config, "jwt_tenant_id", "tenant-env")
+
+    @pytest.mark.parametrize("entry_point", JWT_ENTRY_POINTS, ids=lambda e: e.__name__)
+    def test_every_entry_point_reads_the_env(self, entry_point, jwt_env, show_token):
+        built = entry_point(llm=Mock(), url=URL, token=JWT)
+
+        # Exactly one exchange, of the JWT: a second would mean an inner chain read
+        # IS_JWT again and tried to exchange the Timbr token it was handed.
+        assert show_token.call_count == 1
+        assert show_token.call_args.args[1]["token"] == JWT
+        assert show_token.call_args.args[1]["jwt_tenant_id"] == "tenant-env"
+        conn_params = _conn_params_of(built)
+        assert conn_params["token"] == TIMBR_TOKEN
+        assert conn_params["is_jwt"] is False
+        # The tenant is part of the metadata cache identity, as when passed explicitly.
+        assert conn_params["jwt_tenant_id"] == "tenant-env"
+
+    @pytest.mark.parametrize("entry_point", JWT_ENTRY_POINTS, ids=lambda e: e.__name__)
+    def test_explicit_false_wins_over_env(self, entry_point, jwt_env, show_token):
+        built = entry_point(llm=Mock(), url=URL, token="tk_static", is_jwt=False)
+        show_token.assert_not_called()
+        assert _conn_params_of(built)["token"] == "tk_static"
+
+    @pytest.mark.parametrize("entry_point", JWT_ENTRY_POINTS, ids=lambda e: e.__name__)
+    def test_signature_can_tell_not_passed_from_false(self, entry_point):
+        target = entry_point.__init__ if inspect.isclass(entry_point) else entry_point
+        parameters = inspect.signature(target).parameters
+        assert parameters["is_jwt"].default is None
+        assert parameters["jwt_tenant_id"].default is None
+
+    @pytest.mark.parametrize("make_agent", [TimbrSqlAgent, create_timbr_sql_agent], ids=lambda e: e.__name__)
+    def test_answering_agent_exchanges_once(self, make_agent, jwt_env, show_token):
+        # GenerateAnswerChain builds an ExecuteTimbrQueryChain from its exchanged token.
+        agent = make_agent(llm=Mock(), url=URL, token=JWT, generate_answer=True)
+        assert show_token.call_count == 1
+        inner = agent._chain._execute_chain._get_conn_params()
+        assert inner["token"] == TIMBR_TOKEN
+        assert inner["is_jwt"] is False
+
+    def test_connector_chains_do_not_exchange_again(self, jwt_env, show_token):
+        connector = TimbrLlmConnector(llm=Mock(), url=URL, token=JWT)
+        chain = ExecuteTimbrQueryChain(llm=Mock(), **connector._get_conn_params())
+        assert show_token.call_count == 1
+        assert chain._get_conn_params()["token"] == TIMBR_TOKEN
+
+    def test_explicit_tenant_wins_over_env(self, jwt_env):
+        assert resolve_jwt_settings(None, "tenant-1") == (True, "tenant-1")
+
+    def test_env_tenant_applies_to_an_explicit_jwt(self, monkeypatch):
+        monkeypatch.setattr(config, "jwt_tenant_id", "tenant-env")
+        assert resolve_jwt_settings(True, None) == (True, "tenant-env")
+
+    def test_env_tenant_is_not_applied_to_a_timbr_token(self, monkeypatch):
+        # JWT_TENANT_ID is also set for service principals; a plain token has no tenant.
+        monkeypatch.setattr(config, "jwt_tenant_id", "tenant-env")
+        assert resolve_jwt_settings(None, None) == (False, None)
+        assert resolve_jwt_settings(False, None) == (False, None)
+
+    def test_empty_env_tenant_means_none(self, monkeypatch):
+        monkeypatch.setattr(config, "jwt_tenant_id", "")
+        assert resolve_jwt_settings(True, None) == (True, None)
+
+    def test_string_flags_are_parsed(self, jwt_env):
+        assert resolve_jwt_settings("false", None) == (False, None)
+        assert resolve_jwt_settings("true", None) == (True, "tenant-env")
+
+    def test_rejected_token_error_mentions_is_jwt(self, jwt_env):
+        with patch.object(timbr_auth, "run_query", side_effect=Exception("Error: 401 Unauthorized")):
+            with pytest.raises(ValueError, match="unset IS_JWT or pass is_jwt=False"):
+                ExecuteTimbrQueryChain(llm=Mock(), url=URL, token="tk_static")

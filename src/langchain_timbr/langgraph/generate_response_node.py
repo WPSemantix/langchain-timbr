@@ -38,7 +38,7 @@ class GenerateResponseNode:
         note: Optional[str] = '',
         agent: Optional[str] = None,
         verify_ssl: Optional[bool] = True,
-        is_jwt: Optional[bool] = False,
+        is_jwt: Optional[bool] = None,
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
         debug: Optional[bool] = False,
@@ -76,8 +76,8 @@ class GenerateResponseNode:
         :param note: Optional additional note to extend our llm prompt
         :param agent: Optional Timbr agent name for options setup.
         :param verify_ssl: Whether to verify SSL certificates (default is True).
-        :param is_jwt: Whether to use JWT authentication (default is False).
-        :param jwt_tenant_id: JWT tenant ID for multi-tenant environments (required when is_jwt=True).
+        :param is_jwt: Whether the token is a JWT (optional, defaults to the IS_JWT environment variable). Pass False for a regular Timbr token when IS_JWT is set.
+        :param jwt_tenant_id: Tenant ID of the JWT, for multi-tenant environments (optional, defaults to the JWT_TENANT_ID environment variable when the token is a JWT).
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
         :param enable_trace: Whether to enable trace logging for this node's operations.
         :param enable_history: Whether to enable history logging (default is True).

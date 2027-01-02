@@ -32,7 +32,7 @@ class GenerateTimbrSqlNode:
         max_graph_depth: Optional[int] = config.max_graph_depth,
         agent: Optional[str] = None,
         verify_ssl: Optional[bool] = True,
-        is_jwt: Optional[bool] = False,
+        is_jwt: Optional[bool] = None,
         jwt_tenant_id: Optional[str] = None,
         conn_params: Optional[dict] = None,
         enable_reasoning: Optional[bool] = None,
@@ -70,8 +70,8 @@ class GenerateTimbrSqlNode:
         :param graph_depth: Maximum number of relationship hops to traverse from the source concept during schema exploration (default is 1).
         :param agent: Optional Timbr agent name for options setup.
         :param verify_ssl: Whether to verify SSL certificates (default is True).
-        :param is_jwt: Whether to use JWT authentication (default: False)
-        :param jwt_tenant_id: Tenant ID for JWT authentication when using multi-tenant setup
+        :param is_jwt: Whether the token is a JWT (optional, defaults to the IS_JWT environment variable). Pass False for a regular Timbr token when IS_JWT is set.
+        :param jwt_tenant_id: Tenant ID of the JWT, for multi-tenant environments (optional, defaults to the JWT_TENANT_ID environment variable when the token is a JWT).
         :param conn_params: Extra Timbr connection parameters sent with every request (e.g., 'x-api-impersonate-user').
         :param enable_reasoning: Whether to enable reasoning during SQL generation (default is False).
         :param reasoning_steps: Number of reasoning steps to perform if reasoning is enabled (default is 2).
