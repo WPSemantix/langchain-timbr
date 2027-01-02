@@ -19,7 +19,45 @@ Timbr LangChain LLM SDK is a Python SDK that extends LangChain and LangGraph wit
 ## Dependencies
 
 - Access to a timbr-server
-- Python 3.10 or newer
+- Python 3.10 or newer (3.10 is deprecated, see below)
+
+### Python 3.10 deprecation notice
+
+> IMPORTANT for Python 3.10 users
+>
+> Python 3.10 reached its [end of life](https://peps.python.org/pep-0619/) in October 2026
+> and no longer receives security patches. Support for it in `langchain-timbr` is deprecated.
+>
+> `langchain-timbr` will continue to support Python 3.10 until June 2027. Because security
+> patches are no longer maintained for that Python version, you use it at your own risk, and
+> Timbr takes no liability or responsibility for issues that result from running on it.
+>
+> **If you are on Python 3.10, please plan now and migrate to a later Python version before June 2027.**
+
+### Python 3.13 note
+
+> IMPORTANT for Databricks users on Python 3.13
+>
+> The `databricks` extra is not available on Python 3.13, because `databricks-connect`, one of
+> the packages it needs, cannot be installed there. `langchain-timbr[databricks]` installs only
+> the base package, and the `chat-databricks` LLM type does not work.
+>
+> Querying Databricks data through Timbr is not affected.
+>
+> To use a Databricks-hosted model as the LLM, either stay on Python 3.12 or connect through the
+> `openai` extra, using your workspace's OpenAI-compatible endpoint:
+>
+> ```python
+> from langchain_timbr import LlmWrapper
+>
+> llm = LlmWrapper(
+>     llm_type="openai-chat",
+>     api_key="<databricks-token>",
+>     model="databricks-claude-sonnet-4",
+>     base_url="https://<your-workspace-host>/serving-endpoints",
+>     temperature=0,
+> )
+> ```
 
 ### Python 3.14 note
 
