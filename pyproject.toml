@@ -34,7 +34,8 @@ dependencies = [
   "langchain-community~=0.4.2",
   "langgraph~=1.2.18",
   "langgraph-checkpoint~=4.3.1",
-  "cryptography~=51.0.1",
+  "cryptography~=50.0.2; python_version<'3.11'",
+  "cryptography~=51.0.1; python_version>='3.11'",
   "pyOpenSSL~=26.5.1",
   # transformers 5.21+ requires Python 3.11+
   "transformers~=5.27.1; python_version>='3.11'",
