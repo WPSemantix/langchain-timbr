@@ -1,11 +1,11 @@
 # Python 3.14 fallback lane: base package only.
-# Some pinned extras currently fail on 3.14 (e.g. snowflake~=1.8.0,
-# snowflake-snowpark-python~=1.45.0 require Python <3.14).
+# Provider extras are gated below 3.14 in pyproject.toml until validated end-to-end
+# (databricks-connect, for example, needs numpy<2, which has no 3.14 wheels).
 
 # Install only the base package (core dependencies from pyproject.toml).
 -e .
 
 # Test tooling (not provider extras).
-langchain-tests~=1.1.9
-pytest~=9.0.3
-pytest-rerunfailures~=15.0
+langchain-tests~=1.2.0
+pytest~=9.2.0
+pytest-rerunfailures~=16.7
